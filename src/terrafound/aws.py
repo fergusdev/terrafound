@@ -6,6 +6,7 @@ import IDs: one means resolved, several means ambiguous (the agent or the user p
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable
 
@@ -594,6 +595,88 @@ def l_rds_instance(a: Aws, v: V, region: str, p, idx) -> list[str]:
     return [m for m in members if not prefix or m.startswith(prefix)]
 
 
+# A name generated from `bucket_prefix` or `name_prefix` is the prefix and 26 lowercase hex digits. The AWS
+# provider draws them at random from a hex alphabet in v6; older versions used terraform-plugin-sdk's
+# id.PrefixedUniqueId (a timestamp and a hex counter), which fits the same pattern.
+_UNIQUE_SUFFIX = "[0-9a-f]{26}"
+
+
+def _prefixed(prefix: str, suffix: str = "") -> re.Pattern:
+    return re.compile(re.escape(prefix) + _UNIQUE_SUFFIX + re.escape(suffix))
+
+
+def _prefix_match(v: V, label: str, ids: list[str], live_tags: Callable[[str], dict]) -> Lookup:
+    """Pick between objects whose name fits a configured prefix. Another configuration can use the same
+    prefix, so a prefix alone is weak. Configured tags that the live object carries make the match strong."""
+    if not ids:
+        return Lookup()
+    tags = v["tags_all"] or v["tags"] or {}
+    want = {k: val for k, val in tags.items() if isinstance(val, str)}
+    if want:
+        partial = any(isinstance(v.unknown.get(k), dict) and any(v.unknown[k].values()) for k in ("tags", "tags_all"))
+        txt = _tags_txt(v)
+        tagged = [i for i in ids if want.items() <= live_tags(i).items()]
+        if tagged:
+            return Lookup(tagged, weak=partial,
+                          evidence=f"{label} and tags {txt}" + (" (some tag values unknown)" if partial else ""))
+    if len(ids) == 1:
+        why = "its tags differ from the configured tags" if want else "no known tags"
+        return Lookup(ids, weak=True, evidence=f"{label} only ({why})")
+    return Lookup(ids, weak=True, evidence=label + (", none with the configured tags" if want else ""))
+
+
+def _accepts(client, op: str, param: str) -> bool:
+    shape = client.meta.service_model.operation_model(op).input_shape
+    return shape is not None and param in shape.members
+
+
+def _bucket_region(a: Aws, b: dict, region: str) -> str:
+    if b.get("BucketRegion"):
+        return b["BucketRegion"]
+    loc = a.client("s3", region).get_bucket_location(Bucket=b["Name"]).get("LocationConstraint")
+    return {None: "us-east-1", "": "us-east-1", "EU": "eu-west-1"}.get(loc, loc)
+
+
+def _bucket_tags(a: Aws, bucket: str, region: str) -> dict[str, str]:
+    try:
+        tag_set = a.client("s3", region).get_bucket_tagging(Bucket=bucket).get("TagSet", [])
+    except ClientError as e:
+        if e.response["Error"]["Code"] in ("NoSuchTagSet", "NoSuchTagSetError"):
+            return {}
+        raise
+    return {t["Key"]: t["Value"] for t in tag_set}
+
+
+def l_s3_bucket_prefix(a: Aws, v: V, region: str, p, idx):
+    """A bucket configured with `bucket_prefix`. With `bucket`, the rule has the import ID."""
+    prefix = v["bucket_prefix"]
+    if v["bucket"] or not isinstance(prefix, str):
+        return []
+    suffix = f"-{a.identity()[0]}-{region}-an" if v["bucket_namespace"] == "account-regional" else ""
+    name = _prefixed(prefix, suffix)
+    s3 = a.client("s3", region)
+    # Older botocore models lack these parameters (1.34.0 has none, 1.34.162 no Prefix) and BucketRegion in the
+    # result. AWS rejects unpaged ListBuckets for accounts with a bucket quota above 10,000.
+    kw = {k: val for k, val in (("Prefix", prefix), ("MaxBuckets", 10000)) if _accepts(s3, "ListBuckets", k)}
+    hits = [b for b in a.paginate("s3", region, "list_buckets", "Buckets", **kw) if name.fullmatch(b.get("Name", ""))]
+    names = [b["Name"] for b in hits if _bucket_region(a, b, region) == region]
+    return _prefix_match(v, f"bucket_prefix {prefix}", names, lambda b: _bucket_tags(a, b, region))
+
+
+def l_iam_policy_prefix(a: Aws, v: V, region: str, p, idx):
+    """A policy configured with `name_prefix`. With `name`, the rule has the import ID (the ARN)."""
+    prefix = v["name_prefix"]
+    if v["name"] or not isinstance(prefix, str) or v.unknown.get("path") is True:
+        return []
+    path = v["path"] or "/"
+    name = _prefixed(prefix)
+    pols = a.paginate("iam", region, "list_policies", "Policies", Scope="Local", PathPrefix=path)
+    arns = [x["Arn"] for x in pols if x.get("Path") == path and name.fullmatch(x.get("PolicyName", ""))]
+    label = f"name_prefix {prefix}" + (f" and path {path}" if path != "/" else "")
+    return _prefix_match(v, label, arns, lambda arn: {
+        t["Key"]: t["Value"] for t in a.paginate("iam", region, "list_policy_tags", "Tags", PolicyArn=arn)})
+
+
 LOOKUPS: dict[str, Callable] = {
     "aws_secretsmanager_secret": l_secret,
     "aws_secretsmanager_secret_version": l_secret_version,
@@ -633,4 +716,6 @@ LOOKUPS: dict[str, Callable] = {
     "aws_alb_target_group": l_tg,
     "aws_lb_listener": l_listener,
     "aws_rds_cluster_instance": l_rds_instance,
+    "aws_s3_bucket": l_s3_bucket_prefix,
+    "aws_iam_policy": l_iam_policy_prefix,
 }
