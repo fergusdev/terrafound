@@ -45,6 +45,8 @@ CTX = Ctx(account_id="111122223333", partition="aws", region="us-east-1")
         ("aws_eks_node_group", {"cluster_name": "c", "node_group_name": "ng"}, "c:ng"),
         ("aws_sqs_queue", {"url": "https://sqs.us-east-1.amazonaws.com/1/q"}, "https://sqs.us-east-1.amazonaws.com/1/q"),
         ("aws_iam_account_password_policy", {}, "iam-account-password-policy"),
+        ("aws_ecs_task_definition", {"id": "app", "arn": "arn:aws:ecs:us-east-1:111122223333:task-definition/app:3"},
+         "arn:aws:ecs:us-east-1:111122223333:task-definition/app:3"),
     ],
 )
 def test_rule(type_, values, want):
@@ -61,6 +63,7 @@ def test_rule(type_, values, want):
         ("aws_security_group_rule", {"security_group_id": "sg-1", "type": "ingress", "protocol": "tcp",
                                      "from_port": 443, "to_port": 443}, None),
         ("aws_sqs_queue", {"name": "q"}, {"url": True}),
+        ("aws_ecs_task_definition", {"family": "app"}, {"arn": True}),
     ],
 )
 def test_rule_needs_known_values(type_, values, unknown):
@@ -84,7 +87,7 @@ def test_every_rule_is_callable_with_empty_values():
 def test_synthetic_id_types_have_rules_where_possible():
     for t in ("aws_iam_role_policy_attachment", "aws_security_group_rule", "aws_route", "aws_route_table_association",
               "aws_lambda_permission", "aws_cloudwatch_event_target", "aws_s3_bucket_acl",
-              "aws_secretsmanager_secret_version"):
+              "aws_secretsmanager_secret_version", "aws_ecs_task_definition"):
         assert t in STATE_ID_NOT_IMPORTABLE
         assert t in RULES
 

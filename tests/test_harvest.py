@@ -1,4 +1,5 @@
-from terrafound.harvest import parse_log
+from terrafound.harvest import parse_log, parse_state
+from terrafound.rules import Ctx
 
 
 def ids(text):
@@ -74,3 +75,12 @@ def test_source_records_line_number():
 
 def test_cli_import_line_with_escaped_quote():
     assert ids('aws_ssm_parameter.p: Importing from ID "/a\\"b"...\n') == {"aws_ssm_parameter.p": '/a"b'}
+
+
+def test_task_definition_family_is_not_taken_as_its_import_id():
+    arn = "arn:aws:ecs:us-east-1:111122223333:task-definition/app:3"
+    assert ids("aws_ecs_task_definition.app: Refreshing state... [id=app]\n") == {}
+    state = {"version": 4, "resources": [{"mode": "managed", "type": "aws_ecs_task_definition", "name": "app",
+                                          "instances": [{"attributes": {"id": "app", "arn": arn}}]}]}
+    got, _ = parse_state(state, "old.tfstate", Ctx(account_id=None))
+    assert got["aws_ecs_task_definition.app"].id == arn

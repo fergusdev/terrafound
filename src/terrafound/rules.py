@@ -268,6 +268,8 @@ RULES: dict[str, Rule] = {
     "aws_eks_access_policy_association": fmt("{cluster_name}#{principal_arn}#{policy_arn}"),
     "aws_eks_fargate_profile": fmt("{cluster_name}:{fargate_profile_name}"),
     "aws_ecs_cluster": attr("name"),
+    # Known in old state files only; a plan leaves it unknown, so the AWS lookup picks the revision.
+    "aws_ecs_task_definition": attr("arn"),
     "aws_lambda_function": attr("function_name"),
     "aws_lambda_permission": lambda_permission,
     "aws_lambda_alias": fmt("{function_name}/{name}"),
@@ -327,6 +329,7 @@ STATE_ID_NOT_IMPORTABLE = {
     "aws_acm_certificate_validation",
     "aws_s3_bucket_acl",
     "aws_secretsmanager_secret_version",
+    "aws_ecs_task_definition",  # the state ID is the family; the import ID is a revision ARN
     "random_password",
     "random_string",
     "tls_private_key",

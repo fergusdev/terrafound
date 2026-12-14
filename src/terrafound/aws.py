@@ -6,6 +6,7 @@ import IDs: one means resolved, several means ambiguous (the agent or the user p
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable
 
@@ -456,18 +457,24 @@ def l_acm(a: Aws, v: V, region: str, p, idx) -> list[str]:
     return [c["CertificateArn"] for c in hits]
 
 
-def _consumer_arns(p: "Pending", idx: "PlanIndex") -> set[str]:
-    """ARNs of already-imported resources that reference this certificate in the configuration (for a
-    listener, its load balancer). ACM lists those in InUseBy."""
-    out: set[str] = set()
+def _imported_consumers(p: "Pending", idx: "PlanIndex"):
+    """(address, type, state) of already-imported resources that reference `p` in the configuration."""
     users = idx.consumers_of(p.addr.config_key)
     for address, rc in idx.changes.items():
         pa = A.try_parse(address)
         before = (rc.get("change") or {}).get("before")
         if pa and pa.config_key in users and isinstance(before, dict):
-            for k in ("arn", "load_balancer_arn"):
-                if isinstance(before.get(k), str):
-                    out.add(before[k])
+            yield address, rc.get("type"), before
+
+
+def _consumer_arns(p: "Pending", idx: "PlanIndex") -> set[str]:
+    """ARNs of already-imported resources that reference this certificate in the configuration (for a
+    listener, its load balancer). ACM lists those in InUseBy."""
+    out: set[str] = set()
+    for _, _, before in _imported_consumers(p, idx):
+        for k in ("arn", "load_balancer_arn"):
+            if isinstance(before.get(k), str):
+                out.add(before[k])
     return out
 
 
@@ -634,6 +641,175 @@ def l_rds_instance(a: Aws, v: V, region: str, p, idx) -> list[str]:
     return [m for m in members if not prefix or m.startswith(prefix)]
 
 
+def _code(e: ClientError) -> str:
+    return e.response.get("Error", {}).get("Code", "")
+
+
+def _task_def(a: Aws, region: str, ref: str) -> dict | None:
+    """`ref` is a family (its latest ACTIVE revision), family:revision, or an ARN."""
+    try:
+        return a.client("ecs", region).describe_task_definition(taskDefinition=ref)["taskDefinition"]
+    except ClientError as e:
+        if _code(e) == "ClientException":  # "Unable to describe task definition."
+            return None
+        raise
+
+
+def _images(defs: object) -> dict:
+    """Container name -> image, from container_definitions JSON or DescribeTaskDefinition's list."""
+    if isinstance(defs, str):
+        try:
+            defs = json.loads(defs)
+        except ValueError:
+            return {}
+    return {c.get("name"): c.get("image") for c in defs if isinstance(c, dict)} if isinstance(defs, list) else {}
+
+
+def l_task_definition(a: Aws, v: V, region: str, p: "Pending", idx: "PlanIndex") -> Lookup | list[str]:
+    """The import ID is one revision's ARN, and a family can have many ACTIVE revisions (deploy tools
+    often register their own). Only the revision Terraform would read is strong: the latest when
+    track_latest is set, else the one an imported aws_ecs_service that references this one runs."""
+    family = v["family"]
+    if not family:
+        return []
+    if v["track_latest"]:
+        td = _task_def(a, region, family)
+        return Lookup([td["taskDefinitionArn"]], evidence=f"family {family}; with track_latest set, Terraform "
+                      "reads its latest ACTIVE revision") if td else []
+    want = _images(v["container_definitions"])
+    runs: dict[str, list[str]] = {}
+    differ: list[str] = []
+    for address, type_, before in _imported_consumers(p, idx):
+        ref = before.get("task_definition")
+        # The service stores family:revision, or the ARN if its configuration passes one.
+        if type_ != "aws_ecs_service" or not isinstance(ref, str) or _last(ref).rsplit(":", 1)[0] != family:
+            continue
+        td = _task_def(a, region, ref)
+        if not td or td.get("status") != "ACTIVE":  # the provider can't import an INACTIVE revision
+            continue
+        got = _images(td.get("containerDefinitions"))
+        if any(got.get(n) != img for n, img in want.items()):
+            # Registered by something else, e.g. a pipeline, with the service ignoring task_definition.
+            differ.append(address)
+            continue
+        runs.setdefault(td["taskDefinitionArn"], []).append(address)
+    if runs:
+        users = ", ".join(sorted(x for xs in runs.values() for x in xs))
+        on = f"the ACTIVE revision{'s' if len(runs) > 1 else ''} run by {users}"
+        if not isinstance(v["container_definitions"], str):
+            # Can't rule out a revision registered by something else yet; a later round re-checks.
+            return Lookup(sorted(runs), weak=True, evidence=f"{on} only (container_definitions isn't known "
+                          "yet, so its images can't be compared)")
+        return Lookup(sorted(runs), evidence=on)
+    td = _task_def(a, region, family)
+    if not td:
+        return []
+    note = f"; {', '.join(differ)} runs a revision with other container images" if differ else ""
+    return Lookup([td["taskDefinitionArn"]], weak=True,
+                  evidence=f"family {family}, latest ACTIVE revision only (a family can have many){note}")
+
+
+def l_listener_rule(a: Aws, v: V, region: str, p, idx) -> Lookup | list[str]:
+    # ELBv2 allows one rule per priority on a listener, so this is unique by construction.
+    listener, prio = v["listener_arn"], v["priority"]
+    if not listener or not isinstance(prio, int):
+        return []
+    try:
+        rules = a.paginate("elbv2", region, "describe_rules", "Rules", ListenerArn=listener)
+    except ClientError as e:
+        if _code(e) == "ListenerNotFound":
+            return []
+        raise
+    hits = [r["RuleArn"] for r in rules if not r.get("IsDefault") and r.get("Priority") == str(prio)]
+    return Lookup(hits, evidence=f"listener ARN and priority {prio}")
+
+
+def l_network_interface(a: Aws, v: V, region: str, p, idx) -> Lookup | list[str]:
+    subnet = v["subnet_id"]
+    if not subnet:
+        return []
+    ips = {v["private_ip"]} if isinstance(v["private_ip"], str) else set()
+    for k in ("private_ips", "private_ip_list"):
+        ips |= {x for x in v[k] or [] if isinstance(x, str) and x}
+    if ips:
+        # A private IPv4 address belongs to one network interface at a time.
+        f = [_f("subnet-id", subnet), _f("addresses.private-ip-address", *sorted(ips))]
+        enis = a.paginate("ec2", region, "describe_network_interfaces", "NetworkInterfaces", Filters=f)
+        return Lookup(sorted(e["NetworkInterfaceId"] for e in enis),
+                      evidence=f"subnet ID and private IP {', '.join(sorted(ips))}")
+    tags, desc = _tag_filters(v), v["description"]
+    if not tags and not desc:
+        return []  # every interface in the subnet would match
+    f = [_f("subnet-id", subnet), *tags] + ([_f("description", desc)] if desc else [])
+    enis = a.paginate("ec2", region, "describe_network_interfaces", "NetworkInterfaces", Filters=f)
+    # Interfaces that AWS services create for themselves (load balancers, NAT gateways) aren't Terraform's.
+    got = sorted(e["NetworkInterfaceId"] for e in enis if not e.get("RequesterManaged"))
+    on = " and ".join(([f"description {desc!r}"] if desc else []) + ([f"tags {_tags_txt(v)}"] if tags else []))
+    return Lookup(got, weak=True, evidence=f"subnet ID and {on} only (no known private IP)")
+
+
+def l_access_key(a: Aws, v: V, region: str, p, idx) -> Lookup | list[str]:
+    # Never strong: nothing on a key says Terraform created it, so even a user's only key may not be its.
+    user = v["user"]
+    if not user:
+        return []
+    try:
+        keys = a.paginate("iam", region, "list_access_keys", "AccessKeyMetadata", UserName=user)
+    except ClientError as e:
+        if _code(e) == "NoSuchEntity":
+            return []
+        raise
+    status = v["status"]
+    picked = [k for k in keys if k.get("Status") == status] if status else []
+    on = f"user {user} and status {status}" if picked else f"user {user}"
+    return Lookup(sorted(k["AccessKeyId"] for k in picked or keys), weak=True,
+                  evidence=f"{on} only (a user can hold access keys that Terraform didn't create)")
+
+
+def _named_queries(a: Aws, region: str, workgroup: str) -> tuple[list[dict], int]:
+    """Every named query in the workgroup, and how many BatchGetNamedQuery left unprocessed."""
+    ck = ("athena-named-queries", region, workgroup)
+    if ck not in a._cache:
+        ids = a.paginate("athena", region, "list_named_queries", "NamedQueryIds", WorkGroup=workgroup)
+        got: list[dict] = []
+        missed = 0
+        for i in range(0, len(ids), 50):  # BatchGetNamedQuery takes at most 50 IDs
+            res = a.client("athena", region).batch_get_named_query(NamedQueryIds=ids[i:i + 50])
+            got += res.get("NamedQueries", [])
+            missed += len(res.get("UnprocessedNamedQueryIds", []))
+        a._cache[ck] = (got, missed)
+    return a._cache[ck]  # type: ignore[return-value]
+
+
+def l_athena_named_query(a: Aws, v: V, region: str, p, idx) -> Lookup | list[str]:
+    """Athena doesn't keep names unique and gives each query a random ID. But every argument of this
+    resource forces replacement, so a query that matches all of them is the one Terraform created, or
+    one it can't be told apart from (two such are ambiguous). Name, database and workgroup alone can
+    match a different query, so without the query string the match is weak."""
+    name, db, wg = v["name"], v["database"], v["workgroup"]
+    if not name or not db or not wg:
+        return []
+    queries, missed = _named_queries(a, region, wg)
+    if missed:
+        # A query we couldn't read could be a second match.
+        return Lookup(error=f"aws lookup failed: BatchGetNamedQuery left {missed} named queries in workgroup "
+                      f"{wg} unprocessed")
+    same = [q for q in queries if q.get("Name") == name and q.get("Database") == db]
+    where = f"name {name}, database {db} and workgroup {wg}"
+    query = v["query"]
+    if query is None:
+        return Lookup(sorted(q["NamedQueryId"] for q in same), weak=True,
+                      evidence=f"{where} only (query string not known yet)")
+    desc_known = v.unknown.get("description") is not True
+    exact = [q for q in same if q.get("QueryString") == query
+             and (not desc_known or (q.get("Description") or "") == (v["description"] or ""))]
+    if exact:
+        return Lookup(sorted(q["NamedQueryId"] for q in exact),
+                      evidence=f"{where}, query string" + (" and description" if desc_known else ""))
+    return Lookup(sorted(q["NamedQueryId"] for q in same), weak=True,
+                  evidence=f"{where} only (the query string or description differs)")
+
+
 LOOKUPS: dict[str, Callable] = {
     "aws_secretsmanager_secret": l_secret,
     "aws_secretsmanager_secret_version": l_secret_version,
@@ -673,4 +849,10 @@ LOOKUPS: dict[str, Callable] = {
     "aws_alb_target_group": l_tg,
     "aws_lb_listener": l_listener,
     "aws_rds_cluster_instance": l_rds_instance,
+    "aws_ecs_task_definition": l_task_definition,
+    "aws_lb_listener_rule": l_listener_rule,
+    "aws_alb_listener_rule": l_listener_rule,
+    "aws_network_interface": l_network_interface,
+    "aws_iam_access_key": l_access_key,
+    "aws_athena_named_query": l_athena_named_query,
 }
