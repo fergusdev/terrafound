@@ -1,8 +1,15 @@
-"""Arguments that exist only in Terraform state and never reach the cloud API.
+"""Arguments the provider never reads back from the cloud.
 
-`import` can't read them back, so it leaves the provider default (usually null), and the next
-plan shows an in-place update that changes nothing real. Setting them in state to the configured
-value is exactly what a first apply would do, without the noise in the review.
+Most exist only in Terraform state and never reach the cloud API. A few are inputs the API uses once,
+at create, and never returns. `import` can't recover either kind, so it leaves the provider default
+(usually null), and the next plan shows an in-place update that changes nothing real, or a replace
+when the argument forces one. Setting them in state to the configured value restores what the lost
+state held; for the in-place ones it is exactly what a first apply would do, without the noise in the
+review.
+
+Destroy-time arguments matter beyond the noise. Destroying an object, including the old object in a
+replace, uses the values in state, so an imported task definition with `skip_destroy = true` in the
+config would still be deregistered.
 """
 
 from __future__ import annotations
@@ -40,6 +47,16 @@ STATE_ONLY: dict[str, list[str]] = {
     "aws_route53_zone": ["force_destroy"],
     "aws_vpc_endpoint": ["auto_accept"],
     "aws_ecs_service": ["wait_for_steady_state", "force_new_deployment"],
+    "aws_ecs_task_definition": ["skip_destroy", "track_latest"],
+    "aws_autoscaling_group": ["force_delete", "force_delete_warm_pool", "ignore_failed_scaling_activities",
+                              "wait_for_capacity_timeout", "wait_for_elb_capacity", "min_elb_capacity",
+                              "instance_refresh"],
+    "aws_route53_record": ["allow_overwrite"],
+    "aws_athena_workgroup": ["force_destroy"],
+    # `bucket` and the arguments after it are inputs to the CREATE DATABASE query, never returned.
+    # All but `bucket` force a replace.
+    "aws_athena_database": ["force_destroy", "bucket", "workgroup", "expected_bucket_owner",
+                            "acl_configuration", "encryption_configuration"],
     "aws_eip": ["associate_with_private_ip"],
     "aws_nat_gateway": [],
     "aws_security_group": ["revoke_rules_on_delete"],
@@ -47,6 +64,18 @@ STATE_ONLY: dict[str, list[str]] = {
 }
 STATE_ONLY = {k: v for k, v in STATE_ONLY.items() if v}
 COMMON = ["timeouts"]
+
+
+def _has_unknown(u: object) -> bool:
+    """`after_unknown` keeps the shape of a known block (`[{}]` for a known list block) and marks
+    only unknown leaves `true`."""
+    if u is True:
+        return True
+    if isinstance(u, dict):
+        return any(_has_unknown(x) for x in u.values())
+    if isinstance(u, list):
+        return any(_has_unknown(x) for x in u)
+    return False
 
 
 def _patch_nested(attrs: dict, p: Pending, block: str, key: str) -> int:
@@ -94,7 +123,7 @@ def patch(tf: Terraform, pendings: dict[str, Pending], addresses: set[str]) -> i
                     tf.state_edits.setdefault(a, set()).add(k)
                 changed += n
                 continue
-            if k in p.after and not p.after_unknown.get(k) and attrs.get(k) != p.after[k]:
+            if k in p.after and not _has_unknown(p.after_unknown.get(k)) and attrs.get(k) != p.after[k]:
                 attrs[k] = p.after[k]
                 tf.state_edits.setdefault(a, set()).add(k)
                 changed += 1
