@@ -193,6 +193,14 @@ def secret_version(v: V, c: Ctx) -> str | None:
     return f"{sid}|{ver}" if sid and ver else None
 
 
+def ecs_service(v: V, c: Ctx) -> str | None:
+    # The importer splits `cluster-name/service-name` on "/", so a cluster ARN has to become its name.
+    cluster, name = v["cluster"], v["name"]
+    if not isinstance(cluster, str) or not name:
+        return None
+    return f"{cluster.rsplit('/', 1)[-1] if cluster.startswith('arn:') else cluster}/{name}"
+
+
 def budgets(v: V, c: Ctx) -> str | None:
     name = v["name"]
     acct = v["account_id"] or c.account_id
@@ -268,6 +276,7 @@ RULES: dict[str, Rule] = {
     "aws_eks_access_policy_association": fmt("{cluster_name}#{principal_arn}#{policy_arn}"),
     "aws_eks_fargate_profile": fmt("{cluster_name}:{fargate_profile_name}"),
     "aws_ecs_cluster": attr("name"),
+    "aws_ecs_service": ecs_service,
     "aws_lambda_function": attr("function_name"),
     "aws_lambda_permission": lambda_permission,
     "aws_lambda_alias": fmt("{function_name}/{name}"),
@@ -327,6 +336,7 @@ STATE_ID_NOT_IMPORTABLE = {
     "aws_acm_certificate_validation",
     "aws_s3_bucket_acl",
     "aws_secretsmanager_secret_version",
+    "aws_ecs_service",  # state id is the service ARN; import takes cluster-name/service-name
     "random_password",
     "random_string",
     "tls_private_key",

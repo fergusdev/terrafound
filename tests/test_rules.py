@@ -45,6 +45,8 @@ CTX = Ctx(account_id="111122223333", partition="aws", region="us-east-1")
         ("aws_eks_node_group", {"cluster_name": "c", "node_group_name": "ng"}, "c:ng"),
         ("aws_sqs_queue", {"url": "https://sqs.us-east-1.amazonaws.com/1/q"}, "https://sqs.us-east-1.amazonaws.com/1/q"),
         ("aws_iam_account_password_policy", {}, "iam-account-password-policy"),
+        ("aws_ecs_service", {"cluster": "main", "name": "web"}, "main/web"),
+        ("aws_ecs_service", {"cluster": "arn:aws:ecs:us-east-1:111122223333:cluster/main", "name": "web"}, "main/web"),
     ],
 )
 def test_rule(type_, values, want):
@@ -61,6 +63,7 @@ def test_rule(type_, values, want):
         ("aws_security_group_rule", {"security_group_id": "sg-1", "type": "ingress", "protocol": "tcp",
                                      "from_port": 443, "to_port": 443}, None),
         ("aws_sqs_queue", {"name": "q"}, {"url": True}),
+        ("aws_ecs_service", {"name": "web"}, {"cluster": True}),
     ],
 )
 def test_rule_needs_known_values(type_, values, unknown):
