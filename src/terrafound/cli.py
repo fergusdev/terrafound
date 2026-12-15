@@ -212,8 +212,10 @@ def cmd_rebuild(ns: argparse.Namespace) -> int:
     summary = summarize(final)
     prior_outputs = old_outputs([Path(p) for p in ns.source or []])
     decisions = collect(final, local, var_report, var_sentinels, resolutions, local_refs, prior_outputs)
+    # Imports that worked found their object, so the region was right for them.
+    region_guesses = {a: r.region_guess for a, r in resolutions.items() if r.region_guess and a not in imported}
     md = write(out, summary, resolutions, local, imported, sources, ns.tf, var_report, decisions, tf.state_edits,
-               blocked=findings, state_path=tf.state_path, notes=_notes(tf),
+               blocked=findings, state_path=tf.state_path, notes=_notes(tf, region_guesses),
                outputs=output_rows(final, prior_outputs)[0])
     fp = {k: len(v) for k, v in summary.items()}
     n_open = sum(d.open for d in decisions)
@@ -280,10 +282,19 @@ def _patch_from_plan(tf: Terraform, plan: dict) -> int:
     return patch(tf, pendings, set(pendings)) if pendings else 0
 
 
-def _notes(tf: Terraform) -> list[str]:
+def _notes(tf: Terraform, region_guesses: dict[str, str] | None = None) -> list[str]:
+    out = []
+    if region_guesses:
+        by_reason: dict[str, list[str]] = {}
+        for a, why in sorted(region_guesses.items()):
+            by_reason.setdefault(why, []).append(a)
+        for why, addrs in sorted(by_reason.items()):
+            shown = ", ".join(f"`{a}`" for a in addrs[:10]) + (f" and {len(addrs) - 10} more" if len(addrs) > 10 else "")
+            out.append(f"Not imported, and the lookup or rule for {shown} used a guessed region ({why}). If that "
+                       "provider uses another region, pass those IDs with `--ids`.")
     if tf.had_lockfile:
-        return []
-    return ["The root module has no `.terraform.lock.hcl`, so `init` used the newest provider versions the "
+        return out
+    return out + ["The root module has no `.terraform.lock.hcl`, so `init` used the newest provider versions the "
             "configuration allows. They can differ from the versions that wrote the old state, and the plan can show "
             "differences because of that. terrafound removed the lock file `init` created in the root module; a copy "
             f"is in `{tf.workdir / '.terraform.lock.hcl'}`."]
