@@ -233,3 +233,24 @@ def test_old_outputs_from_state_and_plan_json(tmp_path):
     (tmp_path / "c.log").write_text("aws_vpc.main: Refreshing state... [id=vpc-1]\n")
     assert old_outputs([tmp_path / "a.tfstate", tmp_path / "b.json", tmp_path / "c.log"]) == {
         "x": {"value": 1, "sensitive": False}, "y": {"value": "v", "sensitive": True}}
+
+
+def test_exclusive_attachment_create_is_a_decision():
+    arn = "arn:aws:iam::111122223333:policy/read"
+    p = plan(
+        [rc("aws_iam_policy_attachment.read", "aws_iam_policy_attachment", ["create"],
+            after={"name": "read", "policy_arn": arn, "users": ["ci"]}),
+         rc("aws_iam_group_membership.ops", "aws_iam_group_membership", ["create"],
+            after={"name": "ops", "users": ["a"]}, unknown={"group": True}),
+         rc("aws_iam_role_policy_attachment.ok", "aws_iam_role_policy_attachment", ["create"])],
+        [cfg("aws_iam_policy_attachment.read", "aws_iam_policy_attachment"),
+         cfg("aws_iam_group_membership.ops", "aws_iam_group_membership"),
+         cfg("aws_iam_role_policy_attachment.ok", "aws_iam_role_policy_attachment")],
+    )
+    ds = by_kind(collect(p, {}, {}, {}), "exclusive_create")
+    assert set(ds) == {"aws_iam_policy_attachment.read", "aws_iam_group_membership.ops"}
+    d = ds["aws_iam_policy_attachment.read"]
+    assert d.open and "detaches it from every user, role and group" in d.consequence
+    assert f"aws iam list-entities-for-policy --policy-arn {arn}" in d.options[0]
+    assert d.detail == {"argument": "policy_arn", "value": arn}
+    assert "--group-name <group>" in ds["aws_iam_group_membership.ops"].options[0]

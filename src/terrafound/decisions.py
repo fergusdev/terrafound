@@ -143,6 +143,40 @@ def unreadable_secrets(idx: PlanIndex) -> list[Decision]:
     return out
 
 
+# Types that can't be imported and own something exclusively. Their Read lists every attachment (or
+# member), so after the create the next apply removes whatever the config doesn't list.
+EXCLUSIVE = {
+    "aws_iam_policy_attachment": (
+        "policy_arn", "the policy", "detaches it from every user, role and group the config doesn't list",
+        "aws iam list-entities-for-policy --policy-arn {}",
+        "`aws_iam_role_policy_attachment`, `aws_iam_user_policy_attachment` or `aws_iam_group_policy_attachment`"),
+    "aws_iam_group_membership": (
+        "group", "the group", "removes every user the config doesn't list from it",
+        "aws iam get-group --group-name {}", "`aws_iam_user_group_membership`"),
+}
+
+
+def exclusive_creates(idx: PlanIndex) -> list[Decision]:
+    out = []
+    for rc in _creates(idx, set(EXCLUSIVE)):
+        arg, thing, effect, check, alternative = EXCLUSIVE[rc["type"]]
+        target = ((rc.get("change") or {}).get("after") or {}).get(arg)
+        cmd = check.format(target if isinstance(target, str) and target else f"<{arg}>")
+        out.append(Decision(
+            "exclusive_create", rc["address"],
+            f"`{rc['type']}` can't be imported, so applying creates it. It manages {thing} exclusively: once it "
+            f"exists, Terraform reads every attachment, and the next apply {effect}.",
+            [{"address": rc["address"], "action": "create"}],
+            [
+                f"List what is attached now (`{cmd}`) and make sure the config lists all of it before applying.",
+                f"If some of it belongs to other configurations, manage this with {alternative} instead, which "
+                "only touch what they list.",
+            ],
+            {"argument": arg, "value": target} if isinstance(target, str) else {},
+        ))
+    return out
+
+
 def unrecovered_values(idx: PlanIndex, local: dict, variables: dict, sentinels: dict[str, str]) -> list[Decision]:
     out = []
     for rc in _creates(idx, RECOVERABLE_LOCAL):
@@ -400,7 +434,7 @@ def collect(final: dict, local: dict, variables: dict, sentinels: dict[str, str]
     idx = PlanIndex.load(final, locals_=locals_)
     return (unconfirmed_matches(idx, resolutions or {}) + unrecoverable_local(idx) + unreadable_secrets(idx)
             + unrecovered_values(idx, local, variables, sentinels) + credential_rotations(idx, local, variables)
-            + replacements(idx) + outputs(final, old_outputs or {})[1])
+            + exclusive_creates(idx) + replacements(idx) + outputs(final, old_outputs or {})[1])
 
 
 _BLOCK = re.compile(r'^(resource|data|module) "([^"]+)"(?: "([^"]+)")?')
