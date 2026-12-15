@@ -455,11 +455,46 @@ def _sg_rule(egress: bool):
     return fn
 
 
-def l_vpce(a: Aws, v: V, region: str, p, idx) -> list[str]:
+def l_vpce(a: Aws, v: V, region: str, p, idx) -> list[str] | Lookup:
     if not v["vpc_id"] or not v["service_name"]:
         return []
     f = [_f("vpc-id", v["vpc_id"]), _f("service-name", v["service_name"]), _f("vpc-endpoint-state", "available", "pending", "pendingAcceptance")]
-    return [x["VpcEndpointId"] for x in a.paginate("ec2", region, "describe_vpc_endpoints", "VpcEndpoints", Filters=f)]
+    if v["vpc_endpoint_type"]:
+        f.append(_f("vpc-endpoint-type", v["vpc_endpoint_type"]))
+    eps = a.paginate("ec2", region, "describe_vpc_endpoints", "VpcEndpoints", Filters=f)
+    if len(eps) < 2:
+        return [x["VpcEndpointId"] for x in eps]
+    # A VPC can hold several endpoints for one service (two S3 gateways on different route tables).
+    # Narrow on what the config pins down; a step that matches nothing is skipped.
+    checks = []
+    if v["route_table_ids"]:
+        want_rt = set(v["route_table_ids"])
+        checks.append(("route tables", lambda x: set(x.get("RouteTableIds") or []) == want_rt))
+    if v["subnet_ids"]:
+        want_sn = set(v["subnet_ids"])
+        checks.append(("subnets", lambda x: set(x.get("SubnetIds") or []) == want_sn))
+    tags = v["tags_all"] or v["tags"]
+    if isinstance(tags, dict):
+        checks.append(("tags", lambda x: tags.items() <= {t["Key"]: t["Value"] for t in x.get("Tags") or []}.items()))
+    used = []
+    for what, keep in checks:
+        narrowed = [x for x in eps if keep(x)]
+        if narrowed and len(narrowed) < len(eps):
+            eps, used = narrowed, used + [what]
+    ids = [x["VpcEndpointId"] for x in eps]
+    if not used:
+        return ids
+    evidence = "VPC ID, service name and " + ", ".join(used)
+    if "tags" not in used:
+        return Lookup(ids, evidence=evidence)
+    # tags_all alone is the provider's default_tags, which every endpoint from this stack (or another
+    # stack with the same defaults) carries, and plan JSON leaves unknown tag values out. So only the
+    # resource's own tags, all known, are strong evidence.
+    unknown = any(isinstance(v.unknown.get(k), dict) and any(v.unknown[k].values()) for k in ("tags", "tags_all"))
+    if v["tags"] and not unknown:
+        return Lookup(ids, evidence=evidence)
+    why = "some tag values unknown" if unknown else "the resource sets no tags of its own, only default tags"
+    return Lookup(ids, weak=True, evidence=f"{evidence} ({why})")
 
 
 def l_flow_log(a: Aws, v: V, region: str, p, idx) -> list[str]:
