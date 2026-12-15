@@ -57,6 +57,8 @@ ambiguous matches, and judging whether the final plan is safe.
      another resource). Pass that resource's IDs with `--ids`; terrafound imports them first.
    - `unrecoverable_local`, `unrecovered_value`: applying generates a new value; the item lists
      what uses it.
+   - `unreadable_secret`: an imported IAM access key has no secret in state, and the listed resources
+     read it, so applying could overwrite a stored live credential with an empty value.
    - `credential_rotation`: an update to a password-type argument. `rotates` and `unknown` need
      the user. `safe` ones are listed under "Checked": the value was recovered, but the live
      credential itself can't be read, so mention them to the user too.

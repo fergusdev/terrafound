@@ -92,6 +92,57 @@ def unrecoverable_local(idx: PlanIndex) -> list[Decision]:
     return out
 
 
+# Attributes AWS returns only when the object is created, so an imported one never has them in state.
+CREATE_ONLY_SECRETS = {"aws_iam_access_key": ("secret", "ses_smtp_password_v4")}
+
+
+def _reads(idx: PlanIndex, consumer: str, key: str, attrs: tuple[str, ...]) -> bool:
+    """True when `consumer` reads one of `attrs` of `key`, or reads `key` through a module output (which
+    this can't see into, so it counts)."""
+    cfg = idx.config_resources.get(consumer) or {}
+    refs: set[str] = set()
+    _collect(cfg.get("expressions") or {}, refs)
+    prefix = consumer.rsplit(".", 2)[0] + "." if consumer.count(".") > 1 else ""
+    want = {f"{key}.{a}" for a in attrs}
+    flat = {re.sub(r"\[[^\]]*\]", "", prefix + r) for r in refs}
+    if any(r == w or r.startswith(w + ".") for r in flat for w in want):
+        return True
+    return not any(r == key or r.startswith(key + ".") for r in flat)
+
+
+def unreadable_secrets(idx: PlanIndex) -> list[Decision]:
+    """An imported access key has no `secret` in state, so a resource that stores it (an SSM parameter or
+    a Secrets Manager secret) plans to write an empty or unknown value over the live credential."""
+    out = []
+    for address, rc in sorted(idx.changes.items()):
+        attrs = CREATE_ONLY_SECRETS.get(rc.get("type", ""))
+        change = rc.get("change") or {}
+        if rc.get("mode") != "managed" or not attrs or not isinstance(change.get("before"), dict):
+            continue
+        if any(change["before"].get(x) for x in attrs):
+            continue
+        a = A.parse(address)
+        users = {k for k in idx.consumers_of(a.config_key) if _reads(idx, k, a.config_key, attrs)}
+        if not users:
+            continue
+        hit = affected(idx, users)
+        names = " and ".join(f"`{x}`" for x in attrs)
+        out.append(Decision(
+            "unreadable_secret", address,
+            f"AWS returns {names} only when the key is created, so the imported key has none in state, and "
+            f"what reads them would get an empty or unknown value; {_describe(hit)}. Applying could overwrite "
+            "a stored live credential.",
+            hit,
+            [
+                "Change the config so the resources listed stop reading the key's secret (for example read it from "
+                "where it is stored, or add `ignore_changes` for that argument), then run `rebuild` again.",
+                "Rotate: let Terraform create a new key and roll its secret out to everything listed, then delete "
+                "the imported key.",
+            ],
+        ))
+    return out
+
+
 def unrecovered_values(idx: PlanIndex, local: dict, variables: dict, sentinels: dict[str, str]) -> list[Decision]:
     out = []
     for rc in _creates(idx, RECOVERABLE_LOCAL):
@@ -347,7 +398,7 @@ def collect(final: dict, local: dict, variables: dict, sentinels: dict[str, str]
             resolutions: dict | None = None, locals_: dict | None = None,
             old_outputs: dict | None = None) -> list[Decision]:
     idx = PlanIndex.load(final, locals_=locals_)
-    return (unconfirmed_matches(idx, resolutions or {}) + unrecoverable_local(idx)
+    return (unconfirmed_matches(idx, resolutions or {}) + unrecoverable_local(idx) + unreadable_secrets(idx)
             + unrecovered_values(idx, local, variables, sentinels) + credential_rotations(idx, local, variables)
             + replacements(idx) + outputs(final, old_outputs or {})[1])
 
