@@ -605,20 +605,26 @@ def _prefixed(prefix: str, suffix: str = "") -> re.Pattern:
     return re.compile(re.escape(prefix) + _UNIQUE_SUFFIX + re.escape(suffix))
 
 
-def _prefix_match(v: V, label: str, ids: list[str], live_tags: Callable[[str], dict]) -> Lookup:
+def _prefix_match(v: V, label: str, ids: list[str], live_tags: Callable[[str], "dict | None"]) -> Lookup:
     """Pick between objects whose name fits a configured prefix. Another configuration can use the same
-    prefix, so a prefix alone is weak. Configured tags that the live object carries make the match strong."""
+    prefix, so a prefix alone is weak. The resource's own `tags`, all known, carried by the live object
+    make the match strong. `tags_all` alone holds only the provider's default_tags, which every resource
+    from the same stack (or another stack with the same defaults) carries, so it narrows but stays weak.
+    `live_tags` returns None when an object's tags can't be read; that object counts as untagged."""
     if not ids:
         return Lookup()
-    tags = v["tags_all"] or v["tags"] or {}
-    want = {k: val for k, val in tags.items() if isinstance(val, str)}
+    own = {k: val for k, val in (v["tags"] or {}).items() if isinstance(val, str)}
+    want = {k: val for k, val in (v["tags_all"] or v["tags"] or {}).items() if isinstance(val, str)}
     if want:
         partial = any(isinstance(v.unknown.get(k), dict) and any(v.unknown[k].values()) for k in ("tags", "tags_all"))
         txt = _tags_txt(v)
-        tagged = [i for i in ids if want.items() <= live_tags(i).items()]
+        tagged = [i for i in ids if want.items() <= (live_tags(i) or {}).items()]
+        if tagged and own and not partial:
+            return Lookup(tagged, evidence=f"{label} and tags {txt}")
         if tagged:
-            return Lookup(tagged, weak=partial,
-                          evidence=f"{label} and tags {txt}" + (" (some tag values unknown)" if partial else ""))
+            why = "some tag values unknown" if partial else "the resource sets no tags of its own"
+            return Lookup(tagged, weak=True, evidence=f"{label} and default tags {txt} only ({why})"
+                          if not own else f"{label} and tags {txt} ({why})")
     if len(ids) == 1:
         why = "its tags differ from the configured tags" if want else "no known tags"
         return Lookup(ids, weak=True, evidence=f"{label} only ({why})")
@@ -630,19 +636,39 @@ def _accepts(client, op: str, param: str) -> bool:
     return shape is not None and param in shape.members
 
 
-def _bucket_region(a: Aws, b: dict, region: str) -> str:
+def _code(e: ClientError) -> str:
+    return e.response.get("Error", {}).get("Code", "")
+
+
+# A bucket that is denied to us (an SCP or bucket policy) or deleted since ListBuckets. One such bucket
+# shouldn't fail the lookup for the others.
+_BUCKET_GONE = ("AccessDenied", "NoSuchBucket")
+
+
+def _bucket_region(a: Aws, b: dict, region: str) -> str | None:
+    """None when the bucket's location can't be read; the bucket is then skipped."""
     if b.get("BucketRegion"):
         return b["BucketRegion"]
-    loc = a.client("s3", region).get_bucket_location(Bucket=b["Name"]).get("LocationConstraint")
+    try:
+        loc = a.client("s3", region).get_bucket_location(Bucket=b["Name"]).get("LocationConstraint")
+    except ClientError as e:
+        if _code(e) in _BUCKET_GONE:
+            log.debug(f"skipping bucket {b['Name']}: {describe_error(e)}")
+            return None
+        raise
     return {None: "us-east-1", "": "us-east-1", "EU": "eu-west-1"}.get(loc, loc)
 
 
-def _bucket_tags(a: Aws, bucket: str, region: str) -> dict[str, str]:
+def _bucket_tags(a: Aws, bucket: str, region: str) -> dict[str, str] | None:
+    """None when the tags can't be read, so the bucket stays a prefix-only candidate."""
     try:
         tag_set = a.client("s3", region).get_bucket_tagging(Bucket=bucket).get("TagSet", [])
     except ClientError as e:
-        if e.response["Error"]["Code"] in ("NoSuchTagSet", "NoSuchTagSetError"):
+        if _code(e) in ("NoSuchTagSet", "NoSuchTagSetError"):
             return {}
+        if _code(e) in _BUCKET_GONE:
+            log.debug(f"can't read the tags of bucket {bucket}: {describe_error(e)}")
+            return None
         raise
     return {t["Key"]: t["Value"] for t in tag_set}
 
