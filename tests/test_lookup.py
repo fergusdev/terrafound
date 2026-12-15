@@ -492,6 +492,14 @@ def test_network_interface_private_ip_is_strong():
         {"Name": "addresses.private-ip-address", "Values": ["10.0.1.10"]}]})]
 
 
+def test_network_interface_private_ip_held_by_an_aws_managed_interface_is_not_a_match():
+    from terrafound.aws import l_network_interface
+
+    api = FakeApi({"describe_network_interfaces": [{"NetworkInterfaceId": "eni-elb", "RequesterManaged": True}]})
+    got = l_network_interface(api, V({"subnet_id": "subnet-1", "private_ip": "10.0.1.10"}), "us-east-1", None, None)
+    assert got.candidates == []
+
+
 def test_network_interface_description_and_tags_are_weak():
     from terrafound.aws import l_network_interface
 

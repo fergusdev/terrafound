@@ -732,10 +732,12 @@ def l_network_interface(a: Aws, v: V, region: str, p, idx) -> Lookup | list[str]
     for k in ("private_ips", "private_ip_list"):
         ips |= {x for x in v[k] or [] if isinstance(x, str) and x}
     if ips:
-        # A private IPv4 address belongs to one network interface at a time.
+        # A private IPv4 address belongs to one network interface at a time. If Terraform's interface is
+        # gone, AWS can give the address to one it manages for a service (a load balancer, NAT gateway or
+        # Lambda function); Terraform can't create those, so they're never a match.
         f = [_f("subnet-id", subnet), _f("addresses.private-ip-address", *sorted(ips))]
         enis = a.paginate("ec2", region, "describe_network_interfaces", "NetworkInterfaces", Filters=f)
-        return Lookup(sorted(e["NetworkInterfaceId"] for e in enis),
+        return Lookup(sorted(e["NetworkInterfaceId"] for e in enis if not e.get("RequesterManaged")),
                       evidence=f"subnet ID and private IP {', '.join(sorted(ips))}")
     tags, desc = _tag_filters(v), v["description"]
     if not tags and not desc:
