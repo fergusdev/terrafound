@@ -4,6 +4,7 @@ EXIT_DECISIONS while any is open."""
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 
@@ -91,6 +92,57 @@ def unrecoverable_local(idx: PlanIndex) -> list[Decision]:
     return out
 
 
+# Attributes AWS returns only when the object is created, so an imported one never has them in state.
+CREATE_ONLY_SECRETS = {"aws_iam_access_key": ("secret", "ses_smtp_password_v4")}
+
+
+def _reads(idx: PlanIndex, consumer: str, key: str, attrs: tuple[str, ...]) -> bool:
+    """True when `consumer` reads one of `attrs` of `key`, or reads `key` through a module output (which
+    this can't see into, so it counts)."""
+    cfg = idx.config_resources.get(consumer) or {}
+    refs: set[str] = set()
+    _collect(cfg.get("expressions") or {}, refs)
+    prefix = consumer.rsplit(".", 2)[0] + "." if consumer.count(".") > 1 else ""
+    want = {f"{key}.{a}" for a in attrs}
+    flat = {re.sub(r"\[[^\]]*\]", "", prefix + r) for r in refs}
+    if any(r == w or r.startswith(w + ".") for r in flat for w in want):
+        return True
+    return not any(r == key or r.startswith(key + ".") for r in flat)
+
+
+def unreadable_secrets(idx: PlanIndex) -> list[Decision]:
+    """An imported access key has no `secret` in state, so a resource that stores it (an SSM parameter or
+    a Secrets Manager secret) plans to write an empty or unknown value over the live credential."""
+    out = []
+    for address, rc in sorted(idx.changes.items()):
+        attrs = CREATE_ONLY_SECRETS.get(rc.get("type", ""))
+        change = rc.get("change") or {}
+        if rc.get("mode") != "managed" or not attrs or not isinstance(change.get("before"), dict):
+            continue
+        if any(change["before"].get(x) for x in attrs):
+            continue
+        a = A.parse(address)
+        users = {k for k in idx.consumers_of(a.config_key) if _reads(idx, k, a.config_key, attrs)}
+        if not users:
+            continue
+        hit = affected(idx, users)
+        names = " and ".join(f"`{x}`" for x in attrs)
+        out.append(Decision(
+            "unreadable_secret", address,
+            f"AWS returns {names} only when the key is created, so the imported key has none in state, and "
+            f"what reads them would get an empty or unknown value; {_describe(hit)}. Applying could overwrite "
+            "a stored live credential.",
+            hit,
+            [
+                "Change the config so the resources listed stop reading the key's secret (for example read it from "
+                "where it is stored, or add `ignore_changes` for that argument), then run `rebuild` again.",
+                "Rotate: let Terraform create a new key and roll its secret out to everything listed, then delete "
+                "the imported key.",
+            ],
+        ))
+    return out
+
+
 def unrecovered_values(idx: PlanIndex, local: dict, variables: dict, sentinels: dict[str, str]) -> list[Decision]:
     out = []
     for rc in _creates(idx, RECOVERABLE_LOCAL):
@@ -164,6 +216,13 @@ def _collect(expr: object, out: set[str]) -> None:
             _collect(v, out)
 
 
+def _note(local: dict, config_key: str) -> str:
+    for a, (rid, note) in local.items():
+        if rid and A.parse(a).config_key == config_key:
+            return note
+    return "recovered"
+
+
 def credential_rotations(idx: PlanIndex, local: dict, variables: dict) -> list[Decision]:
     recovered_locals = {A.parse(a).config_key for a, (rid, _) in local.items() if rid}
     unrecovered_locals = {A.parse(a).config_key for a, (rid, _) in local.items() if not rid}
@@ -185,12 +244,17 @@ def credential_rotations(idx: PlanIndex, local: dict, variables: dict) -> list[D
             elif lost_vars:
                 verdict, why = "rotates", f"it comes from {', '.join(f'`var.{n}`' for n in sorted(lost_vars))}, whose value wasn't recovered"
             elif (randoms or found_vars) and randoms <= recovered_locals and root_vars <= found_vars and not module_var:
-                srcs = sorted(randoms) + [f"var.{n}" for n in sorted(found_vars)]
-                verdict, why = "safe", f"it comes from {', '.join(f'`{x}`' for x in srcs)}, whose current value terrafound recovered, so applying writes the same value back"
+                where = [f"`{r}` ({_note(local, r)})" for r in sorted(randoms)]
+                where += [f"`var.{n}` (read from {', '.join(f'`{w}`' for w in variables[n].get('from', [])[:3]) or 'a live resource'})"
+                          for n in sorted(found_vars)]
+                verdict, why = "safe", (
+                    f"it comes from {', '.join(where)}. Applying sends that value. The provider can't read the live "
+                    f"`{arg}` back, so terrafound can't confirm they match; they differ only if the credential was "
+                    "changed outside Terraform")
             else:
                 verdict, why = "unknown", "terrafound can't tell whether the configured value matches the live one"
             consequence = {
-                "safe": f"Applying updates `{arg}`, but {why}.",
+                "safe": f"Applying updates `{arg}` with the value terrafound recovered: {why}.",
                 "rotates": f"Applying sets `{arg}` to a different value and rotates the live credential; {why}.",
                 "unknown": f"Applying sends the configured `{arg}` to the API; {why}, and if they differ the live "
                            "credential rotates.",
@@ -288,12 +352,55 @@ def unconfirmed_matches(idx: PlanIndex, resolutions: dict) -> list[Decision]:
     return out
 
 
+def outputs(final: dict, old: dict[str, dict]) -> tuple[list[dict], list[Decision]]:
+    """Each root output's planned value, and decisions for outputs that differ from the old state or
+    are gone. Sensitive values are compared but never shown."""
+    rows: list[dict] = []
+    out: list[Decision] = []
+    changes = final.get("output_changes") or {}
+    for name in sorted(set(changes) | set(old)):
+        ch = changes.get(name)
+        if ch is None:
+            rows.append({"name": name, "status": "removed"})
+            out.append(Decision(
+                "output_change", f"output.{name}",
+                "The old state has this output, but the configuration no longer defines it. Workspaces that read "
+                "it through `terraform_remote_state` will fail.",
+                [], ["Confirm nothing reads it, or add the output back to the configuration."]))
+            continue
+        sensitive = bool(ch.get("after_sensitive")) or bool((old.get(name) or {}).get("sensitive"))
+        if ch.get("after_unknown"):
+            status = "unknown until apply"
+        elif ch.get("after") in (None, "", [], {}):
+            status = "empty"
+        else:
+            status = "known"
+        if name in old and status != "unknown until apply" and old[name]["value"] != ch.get("after"):
+            status = "differs from old state"
+            shown = "" if sensitive else f" (old `{_short(old[name]['value'])}`, now `{_short(ch.get('after'))}`)"
+            out.append(Decision(
+                "output_change", f"output.{name}",
+                f"After the first apply this output will differ from the old state{shown}. Workspaces that read it "
+                "through `terraform_remote_state` get the new value.",
+                [], ["Check which resource or variable it comes from; a wrong import or a missing variable value is "
+                     "the usual cause.", "If the new value is right, tell the owners of the workspaces that read it."],
+                {"sensitive": sensitive}))
+        rows.append({"name": name, "status": status, "sensitive": sensitive})
+    return rows, out
+
+
+def _short(v: object) -> str:
+    s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+    return s if len(s) <= 80 else s[:77] + "..."
+
+
 def collect(final: dict, local: dict, variables: dict, sentinels: dict[str, str],
-            resolutions: dict | None = None, locals_: dict | None = None) -> list[Decision]:
+            resolutions: dict | None = None, locals_: dict | None = None,
+            old_outputs: dict | None = None) -> list[Decision]:
     idx = PlanIndex.load(final, locals_=locals_)
-    return (unconfirmed_matches(idx, resolutions or {}) + unrecoverable_local(idx)
+    return (unconfirmed_matches(idx, resolutions or {}) + unrecoverable_local(idx) + unreadable_secrets(idx)
             + unrecovered_values(idx, local, variables, sentinels) + credential_rotations(idx, local, variables)
-            + replacements(idx))
+            + replacements(idx) + outputs(final, old_outputs or {})[1])
 
 
 _BLOCK = re.compile(r'^(resource|data|module) "([^"]+)"(?: "([^"]+)")?')
