@@ -193,6 +193,15 @@ def secret_version(v: V, c: Ctx) -> str | None:
     return f"{sid}|{ver}" if sid and ver else None
 
 
+def autoscaling_policy(v: V, c: Ctx) -> str | None:
+    # The importer splits on "/" (v5 into two parts at the first one, v6 into exactly two), so a name
+    # that holds one can't be imported either way.
+    asg, name = v["autoscaling_group_name"], v["name"]
+    if not isinstance(asg, str) or not isinstance(name, str) or "/" in asg or "/" in name:
+        return None
+    return f"{asg}/{name}"
+
+
 def budgets(v: V, c: Ctx) -> str | None:
     name = v["name"]
     acct = v["account_id"] or c.account_id
@@ -268,6 +277,7 @@ RULES: dict[str, Rule] = {
     "aws_eks_access_policy_association": fmt("{cluster_name}#{principal_arn}#{policy_arn}"),
     "aws_eks_fargate_profile": fmt("{cluster_name}:{fargate_profile_name}"),
     "aws_ecs_cluster": attr("name"),
+    "aws_autoscaling_policy": autoscaling_policy,
     "aws_lambda_function": attr("function_name"),
     "aws_lambda_permission": lambda_permission,
     "aws_lambda_alias": fmt("{function_name}/{name}"),
@@ -327,6 +337,7 @@ STATE_ID_NOT_IMPORTABLE = {
     "aws_acm_certificate_validation",
     "aws_s3_bucket_acl",
     "aws_secretsmanager_secret_version",
+    "aws_autoscaling_policy",  # the state ID is the policy name; the import ID is <asg name>/<policy name>
     "random_password",
     "random_string",
     "tls_private_key",
