@@ -7,6 +7,7 @@ import IDs: one means resolved, several means ambiguous (the agent or the user p
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable
 
@@ -19,10 +20,11 @@ if TYPE_CHECKING:
 
 try:
     import boto3
-    from botocore.exceptions import BotoCoreError, ClientError
+    import botocore
+    from botocore.exceptions import BotoCoreError, ClientError, UnknownServiceError
 except ImportError:  # pragma: no cover
-    boto3 = None  # type: ignore[assignment]
-    BotoCoreError = ClientError = Exception  # type: ignore[assignment,misc]
+    boto3 = botocore = None  # type: ignore[assignment]
+    BotoCoreError = ClientError = UnknownServiceError = Exception  # type: ignore[assignment,misc]
 
 
 @dataclass
@@ -34,6 +36,14 @@ class Lookup:
     error: str = ""
     weak: bool = False
     evidence: str = ""
+
+
+class OldBotocore(Exception):
+    """The installed botocore predates an API that a lookup needs."""
+
+    def __init__(self, service: str, op: str):
+        ver = getattr(botocore, "__version__", "?")
+        super().__init__(f"the installed botocore ({ver}) has no {service} {op}; upgrade boto3 and botocore")
 
 
 class Aws:
@@ -61,17 +71,51 @@ class Aws:
             self._partition = ident["Arn"].split(":")[1]
         return self._account, self._partition
 
+    def api(self, service: str, region: str | None, op: str):
+        """The client for `service`, or OldBotocore if the installed botocore doesn't have `op`."""
+        try:
+            c = self.client(service, region)
+        except UnknownServiceError:
+            raise OldBotocore(service, op) from None
+        if not hasattr(c, op):
+            raise OldBotocore(service, op)
+        return c
+
     def paginate(self, service: str, region: str | None, op: str, key: str, **kw) -> list:
         ck = (service, region, op, key, tuple(sorted((k, str(v)) for k, v in kw.items())))
         if ck in self._cache:
             return self._cache[ck]  # type: ignore[return-value]
-        c = self.client(service, region)
+        c = self.api(service, region, op)
         out: list = []
         if c.can_paginate(op):
             for page in c.get_paginator(op).paginate(**kw):
                 out += page.get(key, [])
         else:
             out = getattr(c, op)(**kw).get(key, [])
+        self._cache[ck] = out
+        return out
+
+    def pages(self, service: str, region: str | None, op: str, key: str, marker: str, wrapper: str = "", **kw) -> list:
+        """Like paginate, for operations botocore can't paginate. These page with a marker: `marker` names
+        the request parameter, the response returns NextMarker, inside `wrapper` if there is one."""
+        ck = ("pages", service, region, op, key, tuple(sorted((k, str(v)) for k, v in kw.items())))
+        if ck in self._cache:
+            return self._cache[ck]  # type: ignore[return-value]
+        c = self.api(service, region, op)
+        out: list = []
+        args = dict(kw)
+        seen: set[str] = set()
+        while True:
+            resp = getattr(c, op)(**args)
+            body = (resp.get(wrapper) or {}) if wrapper else resp
+            items = body.get(key) or []
+            out += items
+            nxt = body.get("NextMarker")
+            # Also stop on an empty page or a repeated marker, so a marker that never runs out can't loop.
+            if not nxt or not items or nxt in seen:
+                break
+            seen.add(nxt)
+            args[marker] = nxt
         self._cache[ck] = out
         return out
 
@@ -93,6 +137,8 @@ class Aws:
         except (ClientError, BotoCoreError) as e:
             log.debug(f"lookup {p.address}: {e}")
             return Lookup(error=f"aws lookup failed: {describe_error(e)}")
+        except OldBotocore as e:
+            return Lookup(error=f"aws lookup failed: {e}")
         return Lookup()
 
     def by_tags(self, type_: str, v: V, region: str) -> list[str]:
@@ -172,6 +218,10 @@ MATCHED_ON = {
     "aws_alb_target_group": "name",
     "aws_lb_listener": "load balancer ARN and port",
     "aws_rds_cluster_instance": "cluster membership",
+    "aws_wafv2_ip_set": "name and scope",
+    "aws_wafv2_web_acl": "name and scope",
+    "aws_vpclattice_resource_configuration": "name",
+    "aws_service_discovery_private_dns_namespace": "namespace name and its hosted zone's VPC association",
 }
 
 
@@ -406,11 +456,46 @@ def _sg_rule(egress: bool):
     return fn
 
 
-def l_vpce(a: Aws, v: V, region: str, p, idx) -> list[str]:
+def l_vpce(a: Aws, v: V, region: str, p, idx) -> list[str] | Lookup:
     if not v["vpc_id"] or not v["service_name"]:
         return []
     f = [_f("vpc-id", v["vpc_id"]), _f("service-name", v["service_name"]), _f("vpc-endpoint-state", "available", "pending", "pendingAcceptance")]
-    return [x["VpcEndpointId"] for x in a.paginate("ec2", region, "describe_vpc_endpoints", "VpcEndpoints", Filters=f)]
+    if v["vpc_endpoint_type"]:
+        f.append(_f("vpc-endpoint-type", v["vpc_endpoint_type"]))
+    eps = a.paginate("ec2", region, "describe_vpc_endpoints", "VpcEndpoints", Filters=f)
+    if len(eps) < 2:
+        return [x["VpcEndpointId"] for x in eps]
+    # A VPC can hold several endpoints for one service (two S3 gateways on different route tables).
+    # Narrow on what the config pins down; a step that matches nothing is skipped.
+    checks = []
+    if v["route_table_ids"]:
+        want_rt = set(v["route_table_ids"])
+        checks.append(("route tables", lambda x: set(x.get("RouteTableIds") or []) == want_rt))
+    if v["subnet_ids"]:
+        want_sn = set(v["subnet_ids"])
+        checks.append(("subnets", lambda x: set(x.get("SubnetIds") or []) == want_sn))
+    tags = v["tags_all"] or v["tags"]
+    if isinstance(tags, dict):
+        checks.append(("tags", lambda x: tags.items() <= {t["Key"]: t["Value"] for t in x.get("Tags") or []}.items()))
+    used = []
+    for what, keep in checks:
+        narrowed = [x for x in eps if keep(x)]
+        if narrowed and len(narrowed) < len(eps):
+            eps, used = narrowed, used + [what]
+    ids = [x["VpcEndpointId"] for x in eps]
+    if not used:
+        return ids
+    evidence = "VPC ID, service name and " + ", ".join(used)
+    if "tags" not in used:
+        return Lookup(ids, evidence=evidence)
+    # tags_all alone is the provider's default_tags, which every endpoint from this stack (or another
+    # stack with the same defaults) carries, and plan JSON leaves unknown tag values out. So only the
+    # resource's own tags, all known, are strong evidence.
+    unknown = any(isinstance(v.unknown.get(k), dict) and any(v.unknown[k].values()) for k in ("tags", "tags_all"))
+    if v["tags"] and not unknown:
+        return Lookup(ids, evidence=evidence)
+    why = "some tag values unknown" if unknown else "the resource sets no tags of its own, only default tags"
+    return Lookup(ids, weak=True, evidence=f"{evidence} ({why})")
 
 
 def l_flow_log(a: Aws, v: V, region: str, p, idx) -> list[str]:
@@ -641,8 +726,228 @@ def l_rds_instance(a: Aws, v: V, region: str, p, idx) -> list[str]:
     return [m for m in members if not prefix or m.startswith(prefix)]
 
 
+def _mine(a: Aws, owner: str | None) -> bool:
+    """False for objects that another account shares with this one. A missing owner counts as ours."""
+    return not owner or owner == a.identity()[0]
+
+
+def _arn_account(arn: str | None) -> str | None:
+    parts = (arn or "").split(":")
+    return parts[4] if len(parts) > 5 else None
+
+
+def _block(v: V, name: str) -> V:
+    """The first element of a nested block, with its unknown flags."""
+    if v.unknown.get(name) is True:
+        return V({})
+    vals, unk = v.values.get(name), v.unknown.get(name)
+    first = vals[0] if isinstance(vals, list) and vals and isinstance(vals[0], dict) else {}
+    u = unk[0] if isinstance(unk, list) and unk and isinstance(unk[0], dict) else {}
+    return V(first, u)
+
+
+def l_cf_vpc_origin(a: Aws, v: V, region: str, p, idx) -> Lookup | list[str]:
+    cfg = _block(v, "vpc_origin_endpoint_config")
+    name = cfg["name"]
+    if not name:
+        return []
+    items = a.pages("cloudfront", "us-east-1", "list_vpc_origins", "Items", "Marker", wrapper="VpcOriginList")
+    hits = [x for x in items if x.get("Name") == name and _mine(a, x.get("AccountId"))]
+    # CloudFront doesn't document VPC origin names as unique, so the name alone is weak; the
+    # endpoint it fronts (the ALB, NLB or instance ARN) is known once that resource is imported.
+    arn = cfg["arn"]
+    if arn:
+        return Lookup(sorted(x["Id"] for x in hits if x.get("OriginEndpointArn") == arn),
+                      evidence="name and origin endpoint ARN")
+    return Lookup(sorted(x["Id"] for x in hits), weak=True, evidence="name only (origin endpoint ARN not known yet)")
+
+
+def _waf_named(op: str, key: str):
+    # WAF rejects a second IP set or web ACL with the same name in one scope and Region
+    # (WAFDuplicateItemException), so name and scope identify one object.
+    def fn(a: Aws, v: V, region: str, p, idx) -> list[str]:
+        name, scope = v["name"], v["scope"]
+        if not name or not scope:
+            return []
+        reg = "us-east-1" if scope == "CLOUDFRONT" else region
+        items = a.pages("wafv2", reg, op, key, "NextMarker", Scope=scope, Limit=100)
+        return [f"{x['Id']}/{name}/{scope}" for x in items if x.get("Name") == name]
+
+    return fn
+
+
+def l_ram_share(a: Aws, v: V, region: str, p, idx) -> Lookup | list[str]:
+    name = v["name"]
+    if not name:
+        return []
+    shares = a.paginate("ram", region, "get_resource_shares", "resourceShares",
+                        resourceOwner="SELF", name=name, resourceShareStatus="ACTIVE")
+    hits = [s for s in shares if s.get("name") == name]
+    if not hits:
+        return []
+    # RAM doesn't keep share names unique (CreateResourceShare has no already-exists error). The
+    # resource's own tags are the extra evidence; default tags are on every resource, so they aren't.
+    want = {k: val for k, val in (v["tags"] or {}).items() if isinstance(val, str)}
+    if want:
+        tags = {s["resourceShareArn"]: {t.get("key"): t.get("value") for t in s.get("tags") or []} for s in hits}
+        tagged = [s for s in hits if want.items() <= tags[s["resourceShareArn"]].items()]
+        if tagged:
+            txt = ", ".join(f"{k}={val}" for k, val in sorted(want.items()))
+            return Lookup(sorted(s["resourceShareArn"] for s in tagged), evidence=f"share name and tags {txt}")
+    return Lookup(sorted(s["resourceShareArn"] for s in hits), weak=True,
+                  evidence="share name only (RAM share names aren't unique)")
+
+
+def l_lattice_rcfg(a: Aws, v: V, region: str, p, idx) -> list[str]:
+    # Resource configuration names are unique within the account (CreateResourceConfiguration).
+    name = v["name"]
+    if not name:
+        return []
+    items = a.paginate("vpc-lattice", region, "list_resource_configurations", "items")
+    return [x["id"] for x in items if x.get("name") == name and _mine(a, _arn_account(x.get("arn")))]
+
+
+def l_lattice_rgw(a: Aws, v: V, region: str, p, idx) -> Lookup | list[str]:
+    # Resource gateway names are unique within the account (VPC Lattice User Guide).
+    name = v["name"]
+    if not name:
+        return []
+    items = a.paginate("vpc-lattice", region, "list_resource_gateways", "items")
+    hits = [x for x in items if x.get("name") == name and _mine(a, _arn_account(x.get("arn")))]
+    vpc = v["vpc_id"]
+    if vpc:
+        hits = [x for x in hits if x.get("vpcIdentifier") == vpc]
+    return Lookup(sorted(x["id"] for x in hits), evidence="name and VPC ID" if vpc else "name")
+
+
+def l_private_dns_ns(a: Aws, v: V, region: str, p, idx) -> list[str]:
+    name, vpc = v["name"], v["vpc"]
+    if not name or not vpc:
+        return []
+    want = name.rstrip(".").lower()
+    nss = a.paginate("servicediscovery", region, "list_namespaces", "Namespaces",
+                     Filters=[{"Name": "TYPE", "Values": ["DNS_PRIVATE"], "Condition": "EQ"}])
+    out = []
+    for n in nss:
+        if (n.get("Name") or "").rstrip(".").lower() != want or not _mine(a, n.get("ResourceOwner")):
+            continue
+        # Cloud Map doesn't document namespace names as unique, but Route 53 won't associate one VPC
+        # with two private zones of the same name, so the namespace whose zone has this VPC is the one.
+        zone = ((n.get("Properties") or {}).get("DnsProperties") or {}).get("HostedZoneId")
+        if not zone:
+            continue
+        vpcs = a.api("route53", "us-east-1", "get_hosted_zone").get_hosted_zone(Id=zone).get("VPCs") or []
+        if any(x.get("VPCId") == vpc for x in vpcs):
+            out.append(f"{n['Id']}:{vpc}")
+    return out
+
+
+# A name generated from `bucket_prefix` or `name_prefix` is the prefix and 26 lowercase hex digits. The AWS
+# provider draws them at random from a hex alphabet in v6; older versions used terraform-plugin-sdk's
+# id.PrefixedUniqueId (a timestamp and a hex counter), which fits the same pattern.
+_UNIQUE_SUFFIX = "[0-9a-f]{26}"
+
+
+def _prefixed(prefix: str, suffix: str = "") -> re.Pattern:
+    return re.compile(re.escape(prefix) + _UNIQUE_SUFFIX + re.escape(suffix))
+
+
+def _prefix_match(v: V, label: str, ids: list[str], live_tags: Callable[[str], "dict | None"]) -> Lookup:
+    """Pick between objects whose name fits a configured prefix. Another configuration can use the same
+    prefix, so a prefix alone is weak. The resource's own `tags`, all known, carried by the live object
+    make the match strong. `tags_all` alone holds only the provider's default_tags, which every resource
+    from the same stack (or another stack with the same defaults) carries, so it narrows but stays weak.
+    `live_tags` returns None when an object's tags can't be read; that object counts as untagged."""
+    if not ids:
+        return Lookup()
+    own = {k: val for k, val in (v["tags"] or {}).items() if isinstance(val, str)}
+    want = {k: val for k, val in (v["tags_all"] or v["tags"] or {}).items() if isinstance(val, str)}
+    if want:
+        partial = any(isinstance(v.unknown.get(k), dict) and any(v.unknown[k].values()) for k in ("tags", "tags_all"))
+        txt = _tags_txt(v)
+        tagged = [i for i in ids if want.items() <= (live_tags(i) or {}).items()]
+        if tagged and own and not partial:
+            return Lookup(tagged, evidence=f"{label} and tags {txt}")
+        if tagged:
+            why = "some tag values unknown" if partial else "the resource sets no tags of its own"
+            return Lookup(tagged, weak=True, evidence=f"{label} and default tags {txt} only ({why})"
+                          if not own else f"{label} and tags {txt} ({why})")
+    if len(ids) == 1:
+        why = "its tags differ from the configured tags" if want else "no known tags"
+        return Lookup(ids, weak=True, evidence=f"{label} only ({why})")
+    return Lookup(ids, weak=True, evidence=label + (", none with the configured tags" if want else ""))
+
+
+def _accepts(client, op: str, param: str) -> bool:
+    shape = client.meta.service_model.operation_model(op).input_shape
+    return shape is not None and param in shape.members
+
+
 def _code(e: ClientError) -> str:
     return e.response.get("Error", {}).get("Code", "")
+
+
+# A bucket that is denied to us (an SCP or bucket policy) or deleted since ListBuckets. One such bucket
+# shouldn't fail the lookup for the others.
+_BUCKET_GONE = ("AccessDenied", "NoSuchBucket")
+
+
+def _bucket_region(a: Aws, b: dict, region: str) -> str | None:
+    """None when the bucket's location can't be read; the bucket is then skipped."""
+    if b.get("BucketRegion"):
+        return b["BucketRegion"]
+    try:
+        loc = a.client("s3", region).get_bucket_location(Bucket=b["Name"]).get("LocationConstraint")
+    except ClientError as e:
+        if _code(e) in _BUCKET_GONE:
+            log.debug(f"skipping bucket {b['Name']}: {describe_error(e)}")
+            return None
+        raise
+    return {None: "us-east-1", "": "us-east-1", "EU": "eu-west-1"}.get(loc, loc)
+
+
+def _bucket_tags(a: Aws, bucket: str, region: str) -> dict[str, str] | None:
+    """None when the tags can't be read, so the bucket stays a prefix-only candidate."""
+    try:
+        tag_set = a.client("s3", region).get_bucket_tagging(Bucket=bucket).get("TagSet", [])
+    except ClientError as e:
+        if _code(e) in ("NoSuchTagSet", "NoSuchTagSetError"):
+            return {}
+        if _code(e) in _BUCKET_GONE:
+            log.debug(f"can't read the tags of bucket {bucket}: {describe_error(e)}")
+            return None
+        raise
+    return {t["Key"]: t["Value"] for t in tag_set}
+
+
+def l_s3_bucket_prefix(a: Aws, v: V, region: str, p, idx):
+    """A bucket configured with `bucket_prefix`. With `bucket`, the rule has the import ID."""
+    prefix = v["bucket_prefix"]
+    if v["bucket"] or not isinstance(prefix, str):
+        return []
+    suffix = f"-{a.identity()[0]}-{region}-an" if v["bucket_namespace"] == "account-regional" else ""
+    name = _prefixed(prefix, suffix)
+    s3 = a.client("s3", region)
+    # Older botocore models lack these parameters (1.34.0 has none, 1.34.162 no Prefix) and BucketRegion in the
+    # result. AWS rejects unpaged ListBuckets for accounts with a bucket quota above 10,000.
+    kw = {k: val for k, val in (("Prefix", prefix), ("MaxBuckets", 10000)) if _accepts(s3, "ListBuckets", k)}
+    hits = [b for b in a.paginate("s3", region, "list_buckets", "Buckets", **kw) if name.fullmatch(b.get("Name", ""))]
+    names = [b["Name"] for b in hits if _bucket_region(a, b, region) == region]
+    return _prefix_match(v, f"bucket_prefix {prefix}", names, lambda b: _bucket_tags(a, b, region))
+
+
+def l_iam_policy_prefix(a: Aws, v: V, region: str, p, idx):
+    """A policy configured with `name_prefix`. With `name`, the rule has the import ID (the ARN)."""
+    prefix = v["name_prefix"]
+    if v["name"] or not isinstance(prefix, str) or v.unknown.get("path") is True:
+        return []
+    path = v["path"] or "/"
+    name = _prefixed(prefix)
+    pols = a.paginate("iam", region, "list_policies", "Policies", Scope="Local", PathPrefix=path)
+    arns = [x["Arn"] for x in pols if x.get("Path") == path and name.fullmatch(x.get("PolicyName", ""))]
+    label = f"name_prefix {prefix}" + (f" and path {path}" if path != "/" else "")
+    return _prefix_match(v, label, arns, lambda arn: {
+        t["Key"]: t["Value"] for t in a.paginate("iam", region, "list_policy_tags", "Tags", PolicyArn=arn)})
 
 
 def _task_def(a: Aws, region: str, ref: str) -> dict | None:
@@ -969,6 +1274,15 @@ LOOKUPS: dict[str, Callable] = {
     "aws_alb_target_group": l_tg,
     "aws_lb_listener": l_listener,
     "aws_rds_cluster_instance": l_rds_instance,
+    "aws_cloudfront_vpc_origin": l_cf_vpc_origin,
+    "aws_wafv2_ip_set": _waf_named("list_ip_sets", "IPSets"),
+    "aws_wafv2_web_acl": _waf_named("list_web_acls", "WebACLs"),
+    "aws_ram_resource_share": l_ram_share,
+    "aws_vpclattice_resource_configuration": l_lattice_rcfg,
+    "aws_vpclattice_resource_gateway": l_lattice_rgw,
+    "aws_service_discovery_private_dns_namespace": l_private_dns_ns,
+    "aws_s3_bucket": l_s3_bucket_prefix,
+    "aws_iam_policy": l_iam_policy_prefix,
     "aws_ecs_task_definition": l_task_definition,
     "aws_lb_listener_rule": l_listener_rule,
     "aws_alb_listener_rule": l_listener_rule,
