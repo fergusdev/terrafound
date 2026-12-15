@@ -106,7 +106,7 @@ TAGS = {"env": "prod", "Name": "logs"}
 
 def test_bucket_prefix_with_matching_tags_resolves():
     aws = FakeAws([bucket("logs-" + HEX), bucket("logs-archive")], bucket_tags={"logs-" + HEX: {**TAGS, "extra": "x"}})
-    r = one(prefixed_bucket(tags_all=TAGS), aws)
+    r = one(prefixed_bucket(tags=TAGS, tags_all=TAGS), aws)
     assert (r.status, r.id) == (RESOLVED, "logs-" + HEX)
     assert r.note == "matched on bucket_prefix logs- and tags Name=logs, env=prod"
     assert ("list_buckets", {"Prefix": "logs-", "MaxBuckets": 10000}) in aws.calls
@@ -144,7 +144,7 @@ def test_two_bucket_prefix_matches_are_ambiguous():
 def test_tags_pick_between_two_bucket_prefix_matches():
     other = "logs-" + HEX[::-1]
     aws = FakeAws([bucket("logs-" + HEX), bucket(other)], bucket_tags={"logs-" + HEX: TAGS})
-    r = one(prefixed_bucket(tags_all=TAGS), aws)
+    r = one(prefixed_bucket(tags=TAGS, tags_all=TAGS), aws)
     assert (r.status, r.id) == (RESOLVED, "logs-" + HEX)
 
 
@@ -182,13 +182,46 @@ def test_named_bucket_is_left_to_the_rule():
 
 
 def test_bucket_tagging_errors_are_reported():
-    r = one(prefixed_bucket(tags_all=TAGS), FakeAws([bucket("logs-" + HEX)], tagging_error="AccessDenied"))
-    assert r.status == LOOKUP_ERROR and "AccessDenied on GetBucketTagging" in r.note
+    r = one(prefixed_bucket(tags=TAGS), FakeAws([bucket("logs-" + HEX)], tagging_error="InternalError"))
+    assert r.status == LOOKUP_ERROR and "InternalError on GetBucketTagging" in r.note
+
+
+def test_bucket_whose_tags_are_denied_stays_a_prefix_only_candidate():
+    # An SCP or bucket policy can deny GetBucketTagging on one bucket; that bucket counts as untagged.
+    r = one(prefixed_bucket(tags=TAGS), FakeAws([bucket("logs-" + HEX)], tagging_error="AccessDenied"))
+    assert (r.status, r.candidates) == (NEEDS_CONFIRMATION, ["logs-" + HEX])
+    assert r.note == "matched on bucket_prefix logs- only (its tags differ from the configured tags)"
+
+
+def test_bucket_whose_location_is_denied_or_gone_is_skipped():
+    here, denied, gone = "logs-" + HEX, "logs-" + HEX[::-1], "logs-" + HEX[1:] + "0"
+    aws = FakeAws([{"Name": n} for n in (here, denied, gone)], new_api=False)
+    errors = {denied: "AccessDenied", gone: "NoSuchBucket"}
+
+    def location(Bucket):
+        if Bucket in errors:
+            raise ClientError({"Error": {"Code": errors[Bucket], "Message": "x"}}, "GetBucketLocation")
+        return {"LocationConstraint": None}
+
+    aws.get_bucket_location = location
+    r = one(prefixed_bucket(), aws)
+    assert (r.status, r.candidates) == (NEEDS_CONFIRMATION, [here])
+
+
+def test_default_tags_alone_narrow_but_stay_weak():
+    # tags_all holds only the provider's default_tags, which another stack with this prefix also carries.
+    aws = FakeAws([bucket("logs-" + HEX), bucket("logs-" + HEX[::-1])], bucket_tags={"logs-" + HEX: TAGS})
+    r = one(prefixed_bucket(tags_all=TAGS), aws)
+    assert (r.status, r.candidates) == (NEEDS_CONFIRMATION, ["logs-" + HEX])
+    assert r.note == ("matched on bucket_prefix logs- and default tags Name=logs, env=prod only "
+                      "(the resource sets no tags of its own)")
+    aws = FakeAws(policies=[policy("app-" + HEX)], policy_tags={ARN + "app-" + HEX: TAGS})
+    assert one(prefixed_policy(tags_all=TAGS), aws).status == NEEDS_CONFIRMATION
 
 
 def test_policy_prefix_with_matching_tags_resolves_to_its_arn():
     aws = FakeAws(policies=[policy("app-" + HEX), policy("app-reader")], policy_tags={ARN + "app-" + HEX: TAGS})
-    r = one(prefixed_policy(tags_all=TAGS), aws)
+    r = one(prefixed_policy(tags={"Name": "logs"}, tags_all=TAGS), aws)
     assert (r.status, r.id) == (RESOLVED, ARN + "app-" + HEX)
     assert r.note == "matched on name_prefix app- and tags Name=logs, env=prod"
     assert ("list_policies", {"Scope": "Local", "PathPrefix": "/"}) in aws.calls
