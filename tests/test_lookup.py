@@ -374,6 +374,312 @@ def test_vpc_endpoint_stays_ambiguous_without_evidence():
     assert sorted(l_vpce(FakeVpcEndpoints(S3_GATEWAYS), v, "us-east-1", None, None)) == ["vpce-1", "vpce-2"]
 
 
+class FakeApi:
+    """Stands in for Aws: `paginate` returns pages[op] (or calls it with the arguments), and client
+    methods come from `methods`. Every call is recorded."""
+
+    def __init__(self, pages=None, **methods):
+        self.pages, self.methods, self.calls, self._cache = pages or {}, methods, [], {}
+
+    def paginate(self, service, region, op, key, **kw):
+        self.calls.append((op, kw))
+        res = self.pages[op]
+        if isinstance(res, Exception):
+            raise res
+        return res(**kw) if callable(res) else res
+
+    def client(self, service, region=None):
+        return self
+
+    def __getattr__(self, name):
+        methods = self.__dict__.get("methods", {})
+        if name not in methods:
+            raise AttributeError(name)
+
+        def call(**kw):
+            self.calls.append((name, kw))
+            return methods[name](**kw)
+
+        return call
+
+
+def client_error(code, op):
+    from botocore.exceptions import ClientError
+
+    return ClientError({"Error": {"Code": code, "Message": "x"}}, op)
+
+
+TD_ARN = "arn:aws:ecs:us-east-1:111122223333:task-definition/app:"
+APP_DEFS = '[{"name": "app", "image": "example/app:1"}]'
+
+
+def fake_ecs(revisions, latest):
+    """`revisions` maps revision number -> (status, image)."""
+    def td(rev):
+        status, image = revisions[rev]
+        return {"taskDefinitionArn": f"{TD_ARN}{rev}", "family": "app", "revision": rev, "status": status,
+                "containerDefinitions": [{"name": "app", "image": image}]}
+
+    def describe_task_definition(taskDefinition):
+        ref = taskDefinition.rsplit("/", 1)[-1]
+        if ref == "app":
+            return {"taskDefinition": td(latest)}
+        fam, _, rev = ref.partition(":")
+        if fam != "app" or int(rev) not in revisions:
+            raise client_error("ClientException", "DescribeTaskDefinition")
+        return {"taskDefinition": td(int(rev))}
+
+    return FakeApi(describe_task_definition=describe_task_definition)
+
+
+def ecs_index(services):
+    """`services` maps an aws_ecs_service instance key to its state (None when not imported)."""
+    raw = {
+        "configuration": {"root_module": {"resources": [
+            {"address": "aws_ecs_task_definition.app", "mode": "managed", "type": "aws_ecs_task_definition",
+             "name": "app", "expressions": {}},
+            {"address": "aws_ecs_service.app", "mode": "managed", "type": "aws_ecs_service", "name": "app",
+             "expressions": {"task_definition": {
+                 "references": ["aws_ecs_task_definition.app.arn", "aws_ecs_task_definition.app"]}}},
+        ]}},
+        "resource_changes": [
+            {"address": f'aws_ecs_service.app["{k}"]', "mode": "managed", "type": "aws_ecs_service",
+             "change": {"actions": ["update"] if before else ["create"], "before": before, "after": {}}}
+            for k, before in services.items()
+        ],
+    }
+    return PlanIndex.load(raw)
+
+
+def td_lookup(api, after, idx, unknown=None):
+    from terrafound.aws import l_task_definition
+
+    p = pending("aws_ecs_task_definition.app", "aws_ecs_task_definition", after)
+    return l_task_definition(api, V(after, unknown), "us-east-1", p, idx)
+
+
+TD_AFTER = {"family": "app", "track_latest": False, "container_definitions": APP_DEFS}
+
+
+def test_task_definition_is_the_revision_an_imported_service_runs():
+    api = fake_ecs({3: ("ACTIVE", "example/app:1"), 5: ("ACTIVE", "example/app:1")}, latest=5)
+    got = td_lookup(api, TD_AFTER, ecs_index({"a": {"task_definition": "app:3"}}))
+    assert got.candidates == [f"{TD_ARN}3"] and not got.weak
+    assert 'aws_ecs_service.app["a"]' in got.evidence
+    # The service stores the ARN when its configuration passes one.
+    got = td_lookup(api, TD_AFTER, ecs_index({"a": {"task_definition": f"{TD_ARN}3"}}))
+    assert got.candidates == [f"{TD_ARN}3"] and not got.weak
+
+
+def test_task_definition_latest_revision_is_weak_without_a_service():
+    api = fake_ecs({3: ("ACTIVE", "example/app:1"), 5: ("ACTIVE", "example/app:1")}, latest=5)
+    for idx in (ecs_index({}), ecs_index({"a": None})):
+        got = td_lookup(api, TD_AFTER, idx)
+        assert got.candidates == [f"{TD_ARN}5"] and got.weak
+        assert "latest ACTIVE revision" in got.evidence
+
+
+def test_task_definition_with_track_latest_is_the_latest_revision():
+    api = fake_ecs({3: ("ACTIVE", "example/app:1"), 5: ("ACTIVE", "example/app:1")}, latest=5)
+    got = td_lookup(api, {**TD_AFTER, "track_latest": True}, ecs_index({"a": {"task_definition": "app:3"}}))
+    assert got.candidates == [f"{TD_ARN}5"] and not got.weak
+
+
+def test_task_definition_ignores_service_revisions_terraform_did_not_register():
+    # Revision 4 has another image (a pipeline registered it); revision 2 is INACTIVE and can't be imported.
+    api = fake_ecs({2: ("INACTIVE", "example/app:1"), 4: ("ACTIVE", "example/app:ci-77"),
+                    5: ("ACTIVE", "example/app:ci-78")}, latest=5)
+    got = td_lookup(api, TD_AFTER, ecs_index({"a": {"task_definition": "app:4"}, "b": {"task_definition": "app:2"}}))
+    assert got.candidates == [f"{TD_ARN}5"] and got.weak
+    assert 'aws_ecs_service.app["a"] runs a revision with other container images' in got.evidence
+
+
+def test_task_definition_service_revision_is_weak_until_images_are_known():
+    api = fake_ecs({3: ("ACTIVE", "example/app:1"), 5: ("ACTIVE", "example/app:1")}, latest=5)
+    got = td_lookup(api, {**TD_AFTER, "container_definitions": None}, ecs_index({"a": {"task_definition": "app:3"}}),
+                    {"container_definitions": True})
+    assert got.candidates == [f"{TD_ARN}3"] and got.weak and "isn't known yet" in got.evidence
+
+
+def test_task_definition_services_on_two_revisions_are_ambiguous():
+    api = fake_ecs({3: ("ACTIVE", "example/app:1"), 4: ("ACTIVE", "example/app:1")}, latest=4)
+    got = td_lookup(api, TD_AFTER, ecs_index({"a": {"task_definition": "app:3"}, "b": {"task_definition": "app:4"},
+                                              "c": {"task_definition": "other:9"}}))
+    assert got.candidates == [f"{TD_ARN}3", f"{TD_ARN}4"] and not got.weak
+
+
+def test_task_definition_needs_a_known_family():
+    api = fake_ecs({}, latest=1)
+    assert td_lookup(api, {"family": None}, ecs_index({}), {"family": True}) == []
+    assert api.calls == []
+    assert td_lookup(fake_ecs({}, latest=1), {"family": "missing"}, ecs_index({})) == []
+
+
+RULES_PAGE = [
+    {"RuleArn": "arn:rule/default", "Priority": "default", "IsDefault": True},
+    {"RuleArn": "arn:rule/10", "Priority": "10", "IsDefault": False},
+    {"RuleArn": "arn:rule/20", "Priority": "20", "IsDefault": False},
+]
+
+
+def test_listener_rule_matches_on_listener_and_priority():
+    from terrafound.aws import l_listener_rule
+
+    api = FakeApi({"describe_rules": RULES_PAGE})
+    got = l_listener_rule(api, V({"listener_arn": "arn:listener/1", "priority": 20}), "us-east-1", None, None)
+    assert got.candidates == ["arn:rule/20"] and not got.weak
+    assert api.calls == [("describe_rules", {"ListenerArn": "arn:listener/1"})]
+    got = l_listener_rule(api, V({"listener_arn": "arn:listener/1", "priority": 30}), "us-east-1", None, None)
+    assert got.candidates == []
+
+
+def test_listener_rule_needs_listener_and_priority():
+    from terrafound.aws import l_listener_rule
+
+    api = FakeApi({"describe_rules": RULES_PAGE})
+    assert l_listener_rule(api, V({"priority": 20}, {"listener_arn": True}), "us-east-1", None, None) == []
+    assert l_listener_rule(api, V({"listener_arn": "arn:l/1"}, {"priority": True}), "us-east-1", None, None) == []
+    assert api.calls == []
+    gone = FakeApi({"describe_rules": client_error("ListenerNotFound", "DescribeRules")})
+    assert l_listener_rule(gone, V({"listener_arn": "arn:listener/1", "priority": 20}), "us-east-1", None, None) == []
+
+
+def test_network_interface_private_ip_is_strong():
+    from terrafound.aws import l_network_interface
+
+    api = FakeApi({"describe_network_interfaces": [{"NetworkInterfaceId": "eni-1"}]})
+    got = l_network_interface(api, V({"subnet_id": "subnet-1", "private_ips": ["10.0.1.10"]}), "us-east-1", None, None)
+    assert got.candidates == ["eni-1"] and not got.weak
+    assert api.calls == [("describe_network_interfaces", {"Filters": [
+        {"Name": "subnet-id", "Values": ["subnet-1"]},
+        {"Name": "addresses.private-ip-address", "Values": ["10.0.1.10"]}]})]
+
+
+def test_network_interface_private_ip_held_by_an_aws_managed_interface_is_not_a_match():
+    from terrafound.aws import l_network_interface
+
+    api = FakeApi({"describe_network_interfaces": [{"NetworkInterfaceId": "eni-elb", "RequesterManaged": True}]})
+    got = l_network_interface(api, V({"subnet_id": "subnet-1", "private_ip": "10.0.1.10"}), "us-east-1", None, None)
+    assert got.candidates == []
+
+
+def test_network_interface_description_and_tags_are_weak():
+    from terrafound.aws import l_network_interface
+
+    api = FakeApi({"describe_network_interfaces": [
+        {"NetworkInterfaceId": "eni-1", "RequesterManaged": False},
+        {"NetworkInterfaceId": "eni-2", "RequesterManaged": True},
+    ]})
+    after = {"subnet_id": "subnet-1", "description": "nat", "tags": {"Name": "nat"}}
+    got = l_network_interface(api, V(after, {"private_ip": True, "private_ips": True}), "us-east-1", None, None)
+    assert got.candidates == ["eni-1"] and got.weak
+    assert "description 'nat' and tags Name=nat" in got.evidence
+    assert {"Name": "description", "Values": ["nat"]} in api.calls[0][1]["Filters"]
+
+
+def test_network_interface_needs_more_than_a_subnet():
+    from terrafound.aws import l_network_interface
+
+    api = FakeApi({"describe_network_interfaces": [{"NetworkInterfaceId": "eni-1"}]})
+    for after, unknown in (({"subnet_id": "subnet-1"}, {"private_ip": True}),
+                           ({"private_ips": ["10.0.1.10"]}, {"subnet_id": True})):
+        assert l_network_interface(api, V(after, unknown), "us-east-1", None, None) == []
+    assert api.calls == []
+
+
+def keys(*items):
+    return [{"UserName": "ci", "AccessKeyId": k, "Status": s} for k, s in items]
+
+
+def test_access_key_single_key_is_weak():
+    from terrafound.aws import l_access_key
+    from terrafound.resolve import NEEDS_CONFIRMATION
+
+    api = FakeApi({"list_access_keys": keys(("AKIA1", "Active"))})
+    got = l_access_key(api, V({"user": "ci", "status": "Active"}), "us-east-1", None, None)
+    assert got.candidates == ["AKIA1"] and got.weak
+    assert api.calls == [("list_access_keys", {"UserName": "ci"})]
+    r = one(pending("aws_iam_access_key.ci", "aws_iam_access_key", {"user": "ci"}), aws=FakeAws(got))
+    assert (r.status, r.candidates) == (NEEDS_CONFIRMATION, ["AKIA1"])
+
+
+def test_access_key_narrows_by_status_and_two_keys_are_ambiguous():
+    from terrafound.aws import l_access_key
+
+    api = FakeApi({"list_access_keys": keys(("AKIA1", "Active"), ("AKIA2", "Inactive"))})
+    got = l_access_key(api, V({"user": "ci", "status": "Active"}), "us-east-1", None, None)
+    assert got.candidates == ["AKIA1"] and got.weak and "status Active" in got.evidence
+    api = FakeApi({"list_access_keys": keys(("AKIA1", "Active"), ("AKIA2", "Active"))})
+    r = one(pending("aws_iam_access_key.ci", "aws_iam_access_key", {"user": "ci"}),
+            aws=FakeAws(l_access_key(api, V({"user": "ci", "status": "Active"}), "us-east-1", None, None)))
+    assert (r.status, r.candidates) == (AMBIGUOUS, ["AKIA1", "AKIA2"])
+
+
+def test_access_key_needs_a_known_user():
+    from terrafound.aws import l_access_key
+
+    api = FakeApi({"list_access_keys": keys(("AKIA1", "Active"))})
+    assert l_access_key(api, V({"status": "Active"}, {"user": True}), "us-east-1", None, None) == []
+    assert api.calls == []
+    gone = FakeApi({"list_access_keys": client_error("NoSuchEntity", "ListAccessKeys")})
+    assert l_access_key(gone, V({"user": "ci", "status": "Active"}), "us-east-1", None, None) == []
+
+
+def named(*queries, unprocessed=()):
+    """FakeApi holding named queries given as (id, name, database, query string)."""
+    qs = [{"NamedQueryId": i, "Name": n, "Database": d, "QueryString": s, "WorkGroup": "primary"}
+          for i, n, d, s in queries]
+
+    def batch_get_named_query(NamedQueryIds):
+        return {"NamedQueries": [q for q in qs if q["NamedQueryId"] in NamedQueryIds],
+                "UnprocessedNamedQueryIds": [{"NamedQueryId": u} for u in unprocessed]}
+
+    return FakeApi({"list_named_queries": [q["NamedQueryId"] for q in qs] + list(unprocessed)},
+                   batch_get_named_query=batch_get_named_query)
+
+
+Q_AFTER = {"name": "daily", "database": "logs", "workgroup": "primary", "query": "SELECT 1", "description": None}
+
+
+def nq(api, after=Q_AFTER, unknown=None):
+    from terrafound.aws import l_athena_named_query
+
+    return l_athena_named_query(api, V(after, unknown), "us-east-1", None, None)
+
+
+def test_named_query_with_the_same_query_string_is_strong():
+    api = named(("q1", "daily", "logs", "SELECT 1"), ("q2", "daily", "logs", "SELECT 2"),
+                ("q3", "daily", "other", "SELECT 1"))
+    got = nq(api)
+    assert got.candidates == ["q1"] and not got.weak
+    assert ("list_named_queries", {"WorkGroup": "primary"}) in api.calls
+
+
+def test_identical_named_queries_are_ambiguous():
+    got = nq(named(("q1", "daily", "logs", "SELECT 1"), ("q2", "daily", "logs", "SELECT 1")))
+    assert got.candidates == ["q1", "q2"] and not got.weak
+
+
+def test_named_query_without_the_query_string_is_weak():
+    api = named(("q1", "daily", "logs", "SELECT 1"))
+    got = nq(api, {**Q_AFTER, "query": None}, {"query": True})
+    assert got.candidates == ["q1"] and got.weak and "not known yet" in got.evidence
+    got = nq(api, {**Q_AFTER, "query": "SELECT 42"})
+    assert got.candidates == ["q1"] and got.weak and "differs" in got.evidence
+
+
+def test_named_query_needs_name_database_and_workgroup():
+    api = named(("q1", "daily", "logs", "SELECT 1"))
+    assert nq(api, {**Q_AFTER, "workgroup": None}, {"workgroup": True}) == []
+    assert nq(api, {**Q_AFTER, "name": None}, {"name": True}) == []
+    assert api.calls == []
+
+
+def test_named_query_unprocessed_ids_are_an_error():
+    got = nq(named(("q1", "daily", "logs", "SELECT 1"), unprocessed=("q9",)))
+    assert got.candidates == [] and "unprocessed" in got.error
+
+
 # Lookups below run through the real Aws class against fake botocore clients.
 
 class FakeClient:

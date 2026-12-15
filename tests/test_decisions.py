@@ -38,6 +38,36 @@ def test_unrecoverable_local_lists_replaced_consumers():
     assert "`aws_instance.web` is replaced" in d.consequence
 
 
+def key_plan(consumer_expr, key_before=None):
+    key = {"id": "AKIA1", "user": "ci", "secret": None, "ses_smtp_password_v4": None} if key_before is None \
+        else key_before
+    return plan(
+        [rc("aws_iam_access_key.ci", "aws_iam_access_key", ["no-op"], key, key),
+         rc("aws_ssm_parameter.secret", "aws_ssm_parameter", ["update"], {"value": "live"}, {"value": ""})],
+        [cfg("aws_iam_access_key.ci", "aws_iam_access_key"),
+         cfg("aws_ssm_parameter.secret", "aws_ssm_parameter", {"value": consumer_expr})],
+    )
+
+
+def test_imported_access_key_secret_readers_are_a_decision():
+    p = key_plan(ref("aws_iam_access_key.ci.secret", "aws_iam_access_key.ci"))
+    d = by_kind(collect(p, {}, {}, {}), "unreadable_secret")["aws_iam_access_key.ci"]
+    assert d.open
+    assert d.affected == [{"address": "aws_ssm_parameter.secret", "action": "update"}]
+    assert "overwrite a stored live credential" in d.consequence
+
+
+def test_access_key_readers_of_other_attributes_or_a_new_key_are_not_a_decision():
+    # Reading the key ID is fine; it's in state after import.
+    p = key_plan(ref("aws_iam_access_key.ci.id", "aws_iam_access_key.ci"))
+    assert not by_kind(collect(p, {}, {}, {}), "unreadable_secret")
+    # A key created in this plan gets its secret on create.
+    p["resource_changes"][0]["change"].update(actions=["create"], before=None)
+    p["configuration"]["root_module"]["resources"][1]["expressions"]["value"] = ref(
+        "aws_iam_access_key.ci.secret", "aws_iam_access_key.ci")
+    assert not by_kind(collect(p, {}, {}, {}), "unreadable_secret")
+
+
 def password_plan(source_expr, extra_changes=(), extra_cfg=()):
     return plan(
         [rc("aws_db_instance.db", "aws_db_instance", ["update"], {"password": None}, {"password": "x"}), *extra_changes],

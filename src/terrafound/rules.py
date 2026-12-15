@@ -294,6 +294,8 @@ RULES: dict[str, Rule] = {
     "aws_autoscaling_group": attr("name"),
     "aws_ec2_instance_state": attr("instance_id"),
     "aws_ecs_service": ecs_service,
+    # Known in old state files only; a plan leaves it unknown, so the AWS lookup picks the revision.
+    "aws_ecs_task_definition": attr("arn"),
     "aws_lambda_function": attr("function_name"),
     "aws_lambda_permission": lambda_permission,
     "aws_lambda_alias": fmt("{function_name}/{name}"),
@@ -377,6 +379,7 @@ STATE_ID_NOT_IMPORTABLE = {
     "aws_wafv2_web_acl",
     "aws_service_discovery_private_dns_namespace",
     "aws_ecs_service",  # state id is the service ARN; import takes cluster-name/service-name
+    "aws_ecs_task_definition",  # the state ID is the family; the import ID is a revision ARN
     "random_password",
     "random_string",
     "tls_private_key",

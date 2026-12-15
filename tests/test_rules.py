@@ -77,6 +77,8 @@ CTX = Ctx(account_id="111122223333", partition="aws", region="us-east-1")
         ("tailscale_logstream_configuration", {"log_type": "network", "destination_type": "s3"}, "network"),
         ("aws_ecs_service", {"cluster": "main", "name": "web"}, "main/web"),
         ("aws_ecs_service", {"cluster": "arn:aws:ecs:us-east-1:111122223333:cluster/main", "name": "web"}, "main/web"),
+        ("aws_ecs_task_definition", {"id": "app", "arn": "arn:aws:ecs:us-east-1:111122223333:task-definition/app:3"},
+         "arn:aws:ecs:us-east-1:111122223333:task-definition/app:3"),
     ],
 )
 def test_rule(type_, values, want):
@@ -99,6 +101,7 @@ def test_rule(type_, values, want):
         ("aws_ram_principal_association", {"principal": "222233334444"}, {"resource_share_arn": True}),
         ("aws_glue_catalog_table", {"name": "flows"}, {"database_name": True}),
         ("aws_ecs_service", {"name": "web"}, {"cluster": True}),
+        ("aws_ecs_task_definition", {"family": "app"}, {"arn": True}),
     ],
 )
 def test_rule_needs_known_values(type_, values, unknown):
@@ -130,7 +133,7 @@ def test_synthetic_id_types_have_rules_where_possible():
     for t in ("aws_iam_role_policy_attachment", "aws_security_group_rule", "aws_route", "aws_route_table_association",
               "aws_lambda_permission", "aws_cloudwatch_event_target", "aws_s3_bucket_acl",
               "aws_secretsmanager_secret_version", "aws_wafv2_ip_set", "aws_wafv2_web_acl",
-              "aws_service_discovery_private_dns_namespace"):
+              "aws_service_discovery_private_dns_namespace", "aws_ecs_task_definition"):
         assert t in STATE_ID_NOT_IMPORTABLE
         assert t in RULES
 
