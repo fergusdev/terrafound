@@ -79,6 +79,9 @@ CTX = Ctx(account_id="111122223333", partition="aws", region="us-east-1")
         ("aws_ecs_service", {"cluster": "arn:aws:ecs:us-east-1:111122223333:cluster/main", "name": "web"}, "main/web"),
         ("aws_ecs_task_definition", {"id": "app", "arn": "arn:aws:ecs:us-east-1:111122223333:task-definition/app:3"},
          "arn:aws:ecs:us-east-1:111122223333:task-definition/app:3"),
+        ("aws_autoscaling_policy", {"autoscaling_group_name": "web-20210705232622897600000006",
+                                    "name": "Maintain CPU at 50%"},
+         "web-20210705232622897600000006/Maintain CPU at 50%"),
     ],
 )
 def test_rule(type_, values, want):
@@ -102,6 +105,10 @@ def test_rule(type_, values, want):
         ("aws_glue_catalog_table", {"name": "flows"}, {"database_name": True}),
         ("aws_ecs_service", {"name": "web"}, {"cluster": True}),
         ("aws_ecs_task_definition", {"family": "app"}, {"arn": True}),
+        # The group's name comes from name_prefix, so it's known once the group is imported.
+        ("aws_autoscaling_policy", {"name": "Maintain CPU at 50%"}, {"autoscaling_group_name": True}),
+        # The importer splits the ID on "/".
+        ("aws_autoscaling_policy", {"autoscaling_group_name": "web", "name": "scale/out"}, None),
     ],
 )
 def test_rule_needs_known_values(type_, values, unknown):

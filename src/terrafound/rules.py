@@ -212,6 +212,15 @@ def ecs_service(v: V, c: Ctx) -> str | None:
     return f"{cluster.rsplit('/', 1)[-1] if cluster.startswith('arn:') else cluster}/{name}"
 
 
+def autoscaling_policy(v: V, c: Ctx) -> str | None:
+    # The importer splits on "/" (v5 into two parts at the first one, v6 into exactly two), so a name
+    # that holds one can't be imported either way.
+    asg, name = v["autoscaling_group_name"], v["name"]
+    if not isinstance(asg, str) or not isinstance(name, str) or "/" in asg or "/" in name:
+        return None
+    return f"{asg}/{name}"
+
+
 def budgets(v: V, c: Ctx) -> str | None:
     name = v["name"]
     acct = v["account_id"] or c.account_id
@@ -296,6 +305,7 @@ RULES: dict[str, Rule] = {
     "aws_ecs_service": ecs_service,
     # Known in old state files only; a plan leaves it unknown, so the AWS lookup picks the revision.
     "aws_ecs_task_definition": attr("arn"),
+    "aws_autoscaling_policy": autoscaling_policy,
     "aws_lambda_function": attr("function_name"),
     "aws_lambda_permission": lambda_permission,
     "aws_lambda_alias": fmt("{function_name}/{name}"),
@@ -380,6 +390,7 @@ STATE_ID_NOT_IMPORTABLE = {
     "aws_service_discovery_private_dns_namespace",
     "aws_ecs_service",  # state id is the service ARN; import takes cluster-name/service-name
     "aws_ecs_task_definition",  # the state ID is the family; the import ID is a revision ARN
+    "aws_autoscaling_policy",  # the state ID is the policy name; the import ID is <asg name>/<policy name>
     "random_password",
     "random_string",
     "tls_private_key",
