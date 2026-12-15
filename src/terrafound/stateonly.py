@@ -14,6 +14,9 @@ config would still be deregistered.
 
 from __future__ import annotations
 
+from typing import Callable
+
+from . import log
 from .plan import Pending
 from .tf import Terraform, state_instances
 
@@ -64,6 +67,22 @@ STATE_ONLY: dict[str, list[str]] = {
 }
 STATE_ONLY = {k: v for k, v in STATE_ONLY.items() if v}
 COMMON = ["timeouts"]
+
+
+def _default_is_latest(attrs: dict, want: object) -> bool:
+    """An apply that changes only update_default_version = true calls ModifyLaunchTemplate with
+    DefaultVersion set to latest_version from state (resourceLaunchTemplateUpdate, provider v5 and v6).
+    Import reads both numbers from the live template, so when they're equal the apply changes nothing."""
+    d, latest = attrs.get("default_version"), attrs.get("latest_version")
+    return want is not True or (isinstance(d, int) and d == latest)
+
+
+# Config-only arguments whose first apply can still change the object. Each is set in state only when
+# the check (state attributes, configured value) says the apply would change nothing; otherwise the
+# plan keeps the update, because applying it really would.
+STATE_ONLY_IF: dict[str, dict[str, Callable[[dict, object], bool]]] = {
+    "aws_launch_template": {"update_default_version": _default_is_latest},
+}
 
 
 def _has_unknown(u: object) -> bool:
@@ -176,6 +195,15 @@ def patch(tf: Terraform, pendings: dict[str, Pending], addresses: set[str]) -> i
                 attrs[k] = p.after[k]
                 tf.state_edits.setdefault(a, set()).add(k)
                 changed += 1
+        for k, safe in STATE_ONLY_IF.get(p.type, {}).items():
+            if k not in p.after or _has_unknown(p.after_unknown.get(k)) or attrs.get(k) == p.after[k]:
+                continue
+            if not safe(attrs, p.after[k]):
+                log.info(f"{a}: left {k} for the plan to show; applying it would change the live object")
+                continue
+            attrs[k] = p.after[k]
+            tf.state_edits.setdefault(a, set()).add(k)
+            changed += 1
         if _tags_only_differ_in_state(attrs, p):
             attrs["tags"] = p.after["tags"]
             tf.state_edits.setdefault(a, set()).add("tags")

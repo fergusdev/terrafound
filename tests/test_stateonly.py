@@ -78,3 +78,36 @@ def test_athena_create_time_inputs_are_set():
     assert patch(tf, {p.address: p}, {p.address}) == 3
     assert {k: attrs_of(tf)[k] for k in ("bucket", "workgroup", "force_destroy")} == {
         "bucket": "results", "workgroup": "analytics", "force_destroy": True}
+
+
+def launch_template(default: int, latest: int) -> FakeTf:
+    return FakeTf([res("aws_launch_template", "web", {"id": "lt-0web", "default_version": default,
+                                                     "latest_version": latest, "update_default_version": None})])
+
+
+LT = "aws_launch_template.web"
+
+
+def test_update_default_version_is_set_when_the_default_is_the_latest():
+    tf = launch_template(4, 4)
+    p = pending(LT, "aws_launch_template", {"update_default_version": True})
+    assert patch(tf, {p.address: p}, {p.address}) == 1
+    assert attrs_of(tf)["update_default_version"] is True
+    assert tf.state_edits == {LT: {"update_default_version"}}
+
+
+def test_update_default_version_is_left_when_an_apply_would_move_the_default(capsys):
+    # An apply would call ModifyLaunchTemplate with DefaultVersion 5, so the plan has to show it.
+    tf = launch_template(3, 5)
+    p = pending(LT, "aws_launch_template", {"update_default_version": True})
+    assert patch(tf, {p.address: p}, {p.address}) == 0
+    assert tf.written is None and tf.state_edits == {}
+    assert "left update_default_version for the plan to show" in capsys.readouterr().err
+
+
+def test_update_default_version_false_is_always_set():
+    # With false, an update calls neither CreateLaunchTemplateVersion nor ModifyLaunchTemplate.
+    tf = launch_template(3, 5)
+    p = pending(LT, "aws_launch_template", {"update_default_version": False})
+    assert patch(tf, {p.address: p}, {p.address}) == 1
+    assert attrs_of(tf)["update_default_version"] is False
