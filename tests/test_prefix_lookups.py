@@ -279,7 +279,7 @@ def test_db_subnet_group_prefix_with_tags_resolves_to_its_name():
     aws = FakeAws(pages={"describe_db_subnet_groups": lister([subnet_group(mine), subnet_group(other),
                                                               subnet_group("staging-core-db")])},
                   tags={SN + mine: TAGS, SN + other: {"env": "dev"}})
-    r = one(prefixed("aws_db_subnet_group", "staging-core-", tags_all=TAGS), aws)
+    r = one(prefixed("aws_db_subnet_group", "staging-core-", tags=TAGS, tags_all=TAGS), aws)
     assert (r.status, r.id) == (RESOLVED, mine)
     assert r.note == "matched on name_prefix staging-core- and tags Name=logs, env=prod"
 
@@ -303,7 +303,7 @@ def test_iam_role_prefix():
              {"RoleName": "staging-core-webserver", "Path": "/"}]
     aws = FakeAws(pages={"list_roles": lambda kw: [x for x in roles if x["Path"].startswith(kw["PathPrefix"])]},
                   tags={"staging-core-webserver-" + OLD: TAGS})
-    r = one(prefixed("aws_iam_role", "staging-core-webserver-", path="/", tags_all=TAGS), aws)
+    r = one(prefixed("aws_iam_role", "staging-core-webserver-", path="/", tags=TAGS), aws)
     assert (r.status, r.id) == (RESOLVED, "staging-core-webserver-" + OLD)
     r = one(prefixed("aws_iam_role", "staging-core-webserver-", path="/svc/"), aws)
     assert (r.status, r.candidates) == (NEEDS_CONFIRMATION, ["staging-core-webserver-" + OLD])
@@ -325,7 +325,7 @@ def test_launch_template_prefix_resolves_to_its_id():
     prefix = "staging-blue-core-webserver-"
     lts = [lt(prefix + OLD, "lt-0blue", TAGS), lt(prefix + HEX, "lt-0old"), lt(prefix + "x", "lt-0x", TAGS)]
     aws = FakeAws(pages={"describe_launch_templates": lister(lts)})
-    r = one(prefixed("aws_launch_template", prefix, tags_all=TAGS), aws)
+    r = one(prefixed("aws_launch_template", prefix, tags=TAGS), aws)
     assert (r.status, r.id) == (RESOLVED, "lt-0blue")
     assert ("describe_launch_templates", {"Filters": [{"Name": "launch-template-name", "Values": [prefix + "*"]}]}) \
         in aws.calls
@@ -402,7 +402,8 @@ def test_target_group_prefix_with_tags_resolves():
     blue, green = tg("http-" + OLD), tg("http-" + HEX)
     aws = FakeAws(pages={"describe_target_groups": lister([blue, green])},
                   tags={blue["TargetGroupArn"]: {**TAGS, "Colour": "blue"}, green["TargetGroupArn"]: TAGS})
-    r = one(prefixed("aws_lb_target_group", "http-", port=80, tags_all={**TAGS, "Colour": "blue"}), aws)
+    r = one(prefixed("aws_lb_target_group", "http-", port=80, tags={"Colour": "blue"},
+                     tags_all={**TAGS, "Colour": "blue"}), aws)
     assert (r.status, r.id) == (RESOLVED, blue["TargetGroupArn"])
     # The default tags alone fit both.
     r = one(prefixed("aws_lb_target_group", "http-", port=80, tags_all=TAGS), aws)

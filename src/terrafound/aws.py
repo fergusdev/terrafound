@@ -636,10 +636,6 @@ def _accepts(client, op: str, param: str) -> bool:
     return shape is not None and param in shape.members
 
 
-def _code(e: ClientError) -> str:
-    return e.response.get("Error", {}).get("Code", "")
-
-
 # A bucket that is denied to us (an SCP or bucket policy) or deleted since ListBuckets. One such bucket
 # shouldn't fail the lookup for the others.
 _BUCKET_GONE = ("AccessDenied", "NoSuchBucket")
