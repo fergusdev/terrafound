@@ -215,7 +215,7 @@ def cmd_rebuild(ns: argparse.Namespace) -> int:
     # Imports that worked found their object, so the region was right for them.
     region_guesses = {a: r.region_guess for a, r in resolutions.items() if r.region_guess and a not in imported}
     md = write(out, summary, resolutions, local, imported, sources, ns.tf, var_report, decisions, tf.state_edits,
-               blocked=findings, state_path=tf.state_path, notes=_notes(tf, region_guesses),
+               blocked=findings, state_path=tf.state_path, notes=_notes(tf, region_guesses, final),
                outputs=output_rows(final, prior_outputs)[0])
     fp = {k: len(v) for k, v in summary.items()}
     n_open = sum(d.open for d in decisions)
@@ -287,8 +287,30 @@ def _patch_from_plan(tf: Terraform, plan: dict) -> int:
     return n + (respell(tf, replaces, set(replaces)) if replaces else 0)
 
 
-def _notes(tf: Terraform, region_guesses: dict[str, str] | None = None) -> list[str]:
+# Defaults that stand in for a value set somewhere else, such as an HCP Terraform workspace variable.
+PLACEHOLDERS = {"unknown", "changeme", "change-me", "change_me", "todo", "tbd", "fixme", "placeholder", "replaceme",
+                "replace-me", "replace_me", "xxx", "dummy"}
+
+
+def _placeholder_defaults(plan: dict | None) -> list[str]:
+    """Root variables whose value is a default that looks like a placeholder. terrafound only probes
+    variables without a default, so a lost workspace value behind one of these plans silently."""
+    if not plan:
+        return []
+    defaults = ((plan.get("configuration") or {}).get("root_module") or {}).get("variables") or {}
     out = []
+    for name, v in sorted((plan.get("variables") or {}).items()):
+        default = (defaults.get(name) or {}).get("default")
+        if isinstance(default, str) and default.strip().lower() in PLACEHOLDERS and v.get("value") == default:
+            out.append(f"`var.{name}` uses its default, `{default!r}`, which looks like a placeholder. terrafound only "
+                       "probes variables that have no default, so if the old workspace set this one, pass the value "
+                       "with `--var` or `--var-file`; resources built from it plan the placeholder until you do.")
+    return out
+
+
+def _notes(tf: Terraform, region_guesses: dict[str, str] | None = None,
+           plan: dict | None = None) -> list[str]:
+    out = _placeholder_defaults(plan)
     if region_guesses:
         by_reason: dict[str, list[str]] = {}
         for a, why in sorted(region_guesses.items()):
