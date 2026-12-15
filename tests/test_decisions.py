@@ -38,6 +38,36 @@ def test_unrecoverable_local_lists_replaced_consumers():
     assert "`aws_instance.web` is replaced" in d.consequence
 
 
+def key_plan(consumer_expr, key_before=None):
+    key = {"id": "AKIA1", "user": "ci", "secret": None, "ses_smtp_password_v4": None} if key_before is None \
+        else key_before
+    return plan(
+        [rc("aws_iam_access_key.ci", "aws_iam_access_key", ["no-op"], key, key),
+         rc("aws_ssm_parameter.secret", "aws_ssm_parameter", ["update"], {"value": "live"}, {"value": ""})],
+        [cfg("aws_iam_access_key.ci", "aws_iam_access_key"),
+         cfg("aws_ssm_parameter.secret", "aws_ssm_parameter", {"value": consumer_expr})],
+    )
+
+
+def test_imported_access_key_secret_readers_are_a_decision():
+    p = key_plan(ref("aws_iam_access_key.ci.secret", "aws_iam_access_key.ci"))
+    d = by_kind(collect(p, {}, {}, {}), "unreadable_secret")["aws_iam_access_key.ci"]
+    assert d.open
+    assert d.affected == [{"address": "aws_ssm_parameter.secret", "action": "update"}]
+    assert "overwrite a stored live credential" in d.consequence
+
+
+def test_access_key_readers_of_other_attributes_or_a_new_key_are_not_a_decision():
+    # Reading the key ID is fine; it's in state after import.
+    p = key_plan(ref("aws_iam_access_key.ci.id", "aws_iam_access_key.ci"))
+    assert not by_kind(collect(p, {}, {}, {}), "unreadable_secret")
+    # A key created in this plan gets its secret on create.
+    p["resource_changes"][0]["change"].update(actions=["create"], before=None)
+    p["configuration"]["root_module"]["resources"][1]["expressions"]["value"] = ref(
+        "aws_iam_access_key.ci.secret", "aws_iam_access_key.ci")
+    assert not by_kind(collect(p, {}, {}, {}), "unreadable_secret")
+
+
 def password_plan(source_expr, extra_changes=(), extra_cfg=()):
     return plan(
         [rc("aws_db_instance.db", "aws_db_instance", ["update"], {"password": None}, {"password": "x"}), *extra_changes],
@@ -161,3 +191,45 @@ def test_replace_caused_by_an_unimported_dependency_says_so():
     d = by_kind(collect(p, {}, {}, {}), "replace")["module.network.aws_nat_gateway.nat[0]"]
     assert "`module.network.aws_eip.nat[0]`, not imported yet" in d.consequence
     assert "ignore_changes" not in " ".join(d.options)
+
+
+def test_safe_wording_says_what_was_and_wasnt_checked():
+    d = rotation(password_plan(ref("random_password.db.result", "random_password.db")),
+                 {"random_password.db": ("pw", "recovered from aws_ssm_parameter.db.value")}, {})
+    assert "recovered from aws_ssm_parameter.db.value" in d.consequence
+    assert "can't confirm they match" in d.consequence
+
+
+def test_outputs_are_compared_with_the_old_state():
+    from terrafound.decisions import outputs
+
+    final = {"output_changes": {
+        "same": {"after": "a", "after_unknown": False, "after_sensitive": False},
+        "moved": {"after": "new", "after_unknown": False, "after_sensitive": False},
+        "secret": {"after": "s2", "after_unknown": False, "after_sensitive": True},
+        "later": {"after": None, "after_unknown": True, "after_sensitive": False},
+        "blank": {"after": "", "after_unknown": False, "after_sensitive": False},
+    }}
+    old = {"same": {"value": "a", "sensitive": False}, "moved": {"value": "old", "sensitive": False},
+           "secret": {"value": "s1", "sensitive": True}, "gone": {"value": 1, "sensitive": False}}
+    rows, ds = outputs(final, old)
+    assert {r["name"]: r["status"] for r in rows} == {
+        "same": "known", "moved": "differs from old state", "secret": "differs from old state",
+        "later": "unknown until apply", "blank": "empty", "gone": "removed"}
+    by = {d.address: d for d in ds}
+    assert set(by) == {"output.moved", "output.secret", "output.gone"}
+    assert "`old`" in by["output.moved"].consequence
+    assert "s1" not in by["output.secret"].consequence and "s2" not in by["output.secret"].consequence
+
+
+def test_old_outputs_from_state_and_plan_json(tmp_path):
+    import json
+
+    from terrafound.harvest import old_outputs
+
+    (tmp_path / "a.tfstate").write_text(json.dumps({"version": 4, "resources": [], "outputs": {"x": {"value": 1}}}))
+    (tmp_path / "b.json").write_text(json.dumps({"prior_state": {"values": {"outputs": {
+        "y": {"value": "v", "sensitive": True}}}}}))
+    (tmp_path / "c.log").write_text("aws_vpc.main: Refreshing state... [id=vpc-1]\n")
+    assert old_outputs([tmp_path / "a.tfstate", tmp_path / "b.json", tmp_path / "c.log"]) == {
+        "x": {"value": 1, "sensitive": False}, "y": {"value": "v", "sensitive": True}}
